@@ -9,6 +9,9 @@ import type {
   MemoryVersionRecord,
 } from '@pme/shared';
 import { api, ApiError } from '../api/client';
+import { useI18n } from '../utils/i18n';
+
+const { locale, tx } = useI18n();
 
 const emit = defineEmits<{ (e: 'telemetry-changed'): void }>();
 
@@ -184,35 +187,35 @@ onMounted(loadMemories);
           v-model="searchText"
           class="input"
           style="max-width: 240px"
-          placeholder="关键词过滤…"
+          :placeholder="tx('关键词过滤…', 'Filter by keyword…')"
           @keyup.enter="loadMemories"
         />
         <select v-model="filterStatus" class="select" style="width: 120px" @change="loadMemories">
           <option value="active">Active</option>
           <option value="superseded">Superseded</option>
           <option value="outdated">Outdated</option>
-          <option value="">全部状态</option>
+          <option value="">{{ tx('全部状态', 'All statuses') }}</option>
         </select>
         <select v-model="filterCategory" class="select" style="width: 155px" @change="loadMemories">
-          <option value="">全部分类</option>
+          <option value="">{{ tx('全部分类', 'All categories') }}</option>
           <option v-for="c in CATEGORIES" :key="c" :value="c">{{ c }}</option>
         </select>
         <select v-model="filterEpistemic" class="select" style="width: 155px" @change="loadMemories">
-          <option value="">全部来源</option>
+          <option value="">{{ tx('全部来源', 'All provenance') }}</option>
           <option value="objective_fact">objective_fact</option>
           <option value="user_statement">user_statement</option>
           <option value="model_inference">model_inference</option>
         </select>
         <select v-model="filterReview" class="select" style="width: 165px" @change="loadMemories">
-          <option value="">全部审核状态</option>
+          <option value="">{{ tx('全部审核状态', 'All review states') }}</option>
           <option value="pending_confirmation">pending_confirmation</option>
           <option value="confirmed">confirmed</option>
           <option value="unreviewed">unreviewed</option>
           <option value="rejected">rejected</option>
         </select>
-        <button class="btn" @click="loadMemories">查询</button>
+        <button class="btn" @click="loadMemories">{{ tx('查询', 'Filter') }}</button>
         <button class="btn btn-primary" style="margin-left: auto" @click="showCreate = !showCreate">
-          <Plus :size="14" /> 新增记忆
+          <Plus :size="14" /> {{ tx('新增记忆', 'New Memory') }}
         </button>
       </div>
     </div>
@@ -251,9 +254,9 @@ onMounted(loadMemories);
         <table class="data-table">
           <thead>
             <tr>
-              <th>记忆内容</th>
-              <th>分类</th>
-              <th>来源 / 审核</th>
+              <th>{{ tx('记忆内容', 'Memory Content') }}</th>
+              <th>{{ tx('分类', 'Category') }}</th>
+              <th>{{ tx('来源 / 审核', 'Provenance / Review') }}</th>
               <th class="mono">Conf / Imp</th>
               <th class="mono">Ver</th>
             </tr>
@@ -277,14 +280,14 @@ onMounted(loadMemories);
                 <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
                   <span class="chip" :class="provenanceClass(m.epistemicType)">{{ m.epistemicType }}</span>
                   <template v-if="m.reviewStatus === 'pending_confirmation'">
-                    <span class="chip chip-warn">待确认</span>
+                    <span class="chip chip-warn">{{ tx('待确认', 'Pending') }}</span>
                     <button
                       class="btn btn-sm btn-primary"
                       style="padding: 2px 7px; font-size: 11px"
                       :disabled="reviewingId === m.id"
                       @click.stop="quickReview(m, 'confirm')"
                     >
-                      确认
+                      {{ tx('确认', 'Confirm') }}
                     </button>
                     <button
                       class="btn btn-sm"
@@ -292,7 +295,7 @@ onMounted(loadMemories);
                       :disabled="reviewingId === m.id"
                       @click.stop="quickReview(m, 'reject')"
                     >
-                      拒绝
+                      {{ tx('拒绝', 'Reject') }}
                     </button>
                   </template>
                   <span v-else-if="m.status !== 'active'" class="chip chip-neutral">{{ m.status }}</span>
@@ -313,11 +316,11 @@ onMounted(loadMemories);
       <!-- Detail Inspector -->
       <div class="panel detail-sticky">
         <div class="panel-header">
-          <span class="panel-title">记忆溯源与版本详情</span>
+          <span class="panel-title">{{ tx('记忆溯源与版本详情', 'Provenance & Version Detail') }}</span>
           <span v-if="selected" class="mono" style="font-size: 11px; color: var(--ink-muted)">{{ selected.id }}</span>
         </div>
         <div v-if="!selected" class="panel-body" style="color: var(--ink-muted); font-size: 12.5px">
-          点击左侧任意一条记忆，查看原始证据引用、历史版本演变、执行编辑、确认推断或级联删除。
+          {{ tx('点击左侧任意一条记忆，查看原始证据引用、历史版本演变、执行编辑、确认推断或级联删除。', 'Select any memory on the left to inspect raw evidence spans, version history, edit, confirm, or cascade delete.') }}
         </div>
         <div v-else class="panel-body" style="display: flex; flex-direction: column; gap: 14px">
           <div style="display: flex; flex-wrap: wrap; gap: 6px">
@@ -331,10 +334,10 @@ onMounted(loadMemories);
 
           <div v-if="selected.reviewStatus === 'pending_confirmation'" style="display: flex; gap: 8px">
             <button class="btn btn-primary btn-sm" @click="handleReview('confirm')">
-              <Check :size="13" /> 确认该推断
+              <Check :size="13" /> {{ tx('确认该推断', 'Confirm Memory') }}
             </button>
             <button class="btn btn-danger btn-sm" @click="handleReview('reject')">
-              <X :size="13" /> 拒绝并隔离
+              <X :size="13" /> {{ tx('拒绝并隔离', 'Reject & Quarantine') }}
             </button>
           </div>
 
@@ -345,14 +348,14 @@ onMounted(loadMemories);
                 Importance: {{ editImportance.toFixed(2) }}
                 <input v-model.number="editImportance" type="range" min="0" max="1" step="0.05" />
               </label>
-              <button class="btn btn-primary btn-sm" @click="handleSaveEdit">保存新版本</button>
+              <button class="btn btn-primary btn-sm" @click="handleSaveEdit">{{ tx('保存新版本', 'Save New Version') }}</button>
             </div>
           </div>
 
           <!-- Original Evidence -->
           <div>
-            <div class="sub-head"><Quote :size="13" /> 原始证据追溯 ({{ evidence.length }})</div>
-            <div v-if="evidence.length === 0" class="muted-note">手动写入记忆（无关联对话原文）。</div>
+            <div class="sub-head"><Quote :size="13" /> {{ tx('原始证据追溯', 'Raw Evidence Provenance') }} ({{ evidence.length }})</div>
+            <div v-if="evidence.length === 0" class="muted-note">{{ tx('手动写入记忆（无关联对话原文）。', 'Manually created memory (no linked dialogue span).') }}</div>
             <div v-for="ev in evidence" :key="ev.episodeId + ev.memoryVersion" class="evidence-box">
               <div class="mono" style="font-size: 11px; color: var(--ink-muted)">
                 v{{ ev.memoryVersion }} · episode={{ ev.episodeId }} · span [{{ ev.charStart }}, {{ ev.charEnd }}]
@@ -363,12 +366,12 @@ onMounted(loadMemories);
 
           <!-- Version History -->
           <div>
-            <div class="sub-head"><History :size="13" /> 历史版本 ({{ versions.length }})</div>
+            <div class="sub-head"><History :size="13" /> {{ tx('历史版本', 'Version History') }} ({{ versions.length }})</div>
             <div v-for="v in versions" :key="v.version" class="ver-row">
               <span class="chip chip-neutral">v{{ v.version }}</span>
               <span style="flex: 1">{{ v.snapshot.content || '(deleted)' }}</span>
               <span class="mono" style="font-size: 11px; color: var(--ink-muted)">
-                {{ new Date(v.createdAt).toLocaleString('zh-CN') }}
+                {{ new Date(v.createdAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN') }}
               </span>
             </div>
           </div>
@@ -376,10 +379,10 @@ onMounted(loadMemories);
           <!-- Cascade Delete -->
           <div v-if="selected.status !== 'deleted'" class="danger-zone">
             <label style="display: flex; align-items: center; gap: 6px; font-size: 12px">
-              <input v-model="suppressReextraction" type="checkbox" /> 写入墓碑以阻止从历史对话再次提取（遗忘模式）
+              <input v-model="suppressReextraction" type="checkbox" /> {{ tx('写入墓碑以阻止从历史对话再次提取（遗忘模式）', 'Write suppression tombstone to prevent re-extraction') }}
             </label>
             <button class="btn btn-danger btn-sm" @click="handleDelete">
-              <Trash2 :size="13" /> 级联删除该记忆
+              <Trash2 :size="13" /> {{ tx('级联删除该记忆', 'Cascade Delete Memory') }}
             </button>
           </div>
         </div>

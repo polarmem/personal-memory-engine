@@ -5,10 +5,14 @@ import type { ConversationSession, Episode, ModelRoutingConfig } from '@pme/shar
 import { api, ApiError, type ChatTurnResult } from '../api/client';
 import {
   LIFECYCLE_META,
-  NO_MATCH_LABELS,
-  QUERY_INTENT_LABELS,
-  SOURCE_CHANNEL_LABELS,
+  tChannel,
+  tIntent,
+  tLifecycle,
+  tNoMatch,
 } from '../utils/traceLabels';
+import { useI18n } from '../utils/i18n';
+
+const { locale, tx } = useI18n();
 
 const props = defineProps<{
   activeModel: ModelRoutingConfig['chat'] | null;
@@ -197,7 +201,7 @@ onMounted(loadConversations);
         :class="{ active: mobilePane === 'sessions' }"
         @click="mobilePane = 'sessions'"
       >
-        会话列表 ({{ conversations.length }})
+        {{ tx('会话列表', 'Sessions') }} ({{ conversations.length }})
       </button>
       <button
         type="button"
@@ -205,7 +209,7 @@ onMounted(loadConversations);
         :class="{ active: mobilePane === 'chat' }"
         @click="mobilePane = 'chat'"
       >
-        对话流
+        {{ tx('对话流', 'Chat') }}
       </button>
       <button
         type="button"
@@ -213,16 +217,16 @@ onMounted(loadConversations);
         :class="{ active: mobilePane === 'inspector' }"
         @click="mobilePane = 'inspector'"
       >
-        记忆检查{{ latestTurn ? ` (${latestTurn.retrieval.memories.length})` : '' }}
+        {{ tx('记忆检查', 'Inspector') }}{{ latestTurn ? ` (${latestTurn.retrieval.memories.length})` : '' }}
       </button>
     </div>
 
     <!-- Left Column: Sessions -->
     <section class="sessions-col" :class="{ 'mobile-pane-active': mobilePane === 'sessions' }">
       <div class="col-header">
-        <span class="panel-title">会话列表</span>
+        <span class="panel-title">{{ tx('会话列表', 'Sessions') }}</span>
         <button class="btn btn-primary btn-sm" @click="createNewConversation">
-          <Plus :size="13" /> 新建
+          <Plus :size="13" /> {{ tx('新建', 'New') }}
         </button>
       </div>
       <div class="session-list">
@@ -238,19 +242,19 @@ onMounted(loadConversations);
             @click="selectConversation(c.id)"
           >
             <div class="session-title">{{ c.title }}</div>
-            <div class="mono session-meta">{{ new Date(c.updatedAt).toLocaleDateString('zh-CN') }}</div>
+            <div class="mono session-meta">{{ new Date(c.updatedAt).toLocaleDateString(locale === 'en' ? 'en-US' : 'zh-CN') }}</div>
           </button>
           <button
             type="button"
             class="session-del-btn"
-            title="删除该会话"
+            :title="tx('删除该会话', 'Delete session')"
             @click.stop="handleDeleteConversation(c)"
           >
             <Trash2 :size="13" />
           </button>
         </div>
         <div v-if="conversations.length === 0" class="empty-hint">
-          点击「新建」开启一段带长期记忆的对话。
+          {{ tx('点击「新建」开启一段带长期记忆的对话。', 'Click "New" to start a memory-backed conversation.') }}
         </div>
       </div>
     </section>
@@ -259,7 +263,7 @@ onMounted(loadConversations);
     <section class="chat-col" :class="{ 'mobile-pane-active': mobilePane === 'chat' }">
       <div class="col-header chat-col-header">
         <div class="chat-header-title">
-          <span class="panel-title" style="white-space: nowrap">对话流</span>
+          <span class="panel-title" style="white-space: nowrap">{{ tx('对话流', 'Conversation') }}</span>
           <span v-if="props.activeModel" class="chip chip-stmt model-chip">
             {{ props.activeModel.provider }} / {{ props.activeModel.model }}
           </span>
@@ -311,11 +315,11 @@ onMounted(loadConversations);
           v-model="messageInput"
           class="textarea"
           rows="2"
-          placeholder="输入消息…（按 Enter 发送，Shift+Enter 换行）"
+          :placeholder="tx('输入消息…（按 Enter 发送，Shift+Enter 换行）', 'Message your memory-backed AI… (Enter to send, Shift+Enter for newline)')"
           @keydown.enter.exact.prevent="handleSend"
         />
         <button type="submit" class="btn btn-primary" :disabled="sending || !messageInput.trim()">
-          <Send :size="14" /> {{ sending ? '思考与检索中…' : '发送' }}
+          <Send :size="14" /> {{ sending ? tx('思考与检索中…', 'Retrieving…') : tx('发送', 'Send') }}
         </button>
       </form>
     </section>
@@ -323,7 +327,7 @@ onMounted(loadConversations);
     <!-- Right Column: Live Retrieval & Extraction Inspector -->
     <section class="inspector-col" :class="{ 'mobile-pane-active': mobilePane === 'inspector' }">
       <div class="col-header">
-        <span class="panel-title">实时记忆检索与提取检查器</span>
+        <span class="panel-title">{{ tx('实时记忆检索与提取检查器', 'Live Retrieval & Extraction Inspector') }}</span>
         <span v-if="latestTurn" class="chip chip-neutral mono">
           {{ latestTurn.retrieval.trace.localLatencyMs }}ms
         </span>
@@ -331,7 +335,7 @@ onMounted(loadConversations);
 
       <div class="inspector-scroll">
         <div v-if="!latestTurn" class="empty-hint">
-          发送一条消息后，此处实时显示动态检索命中的记忆、混合打分明细、Token 预算及本轮新提取/更新的长期记忆。
+          {{ tx('发送一条消息后，此处实时显示动态检索命中的记忆、混合打分明细、Token 预算及本轮新提取/更新的长期记忆。', 'Send a message to inspect hybrid retrieval scores, matched graph entities, token budget, and newly extracted memories in real time.') }}
         </div>
 
         <template v-else>
@@ -373,13 +377,13 @@ onMounted(loadConversations);
           <!-- Newly extracted / updated -->
           <div class="inspector-section">
             <div class="section-head">
-              <Sparkles :size="13" /> 本轮提取 ({{ latestTurn.extraction.created.length }} 新增 · {{ latestTurn.extraction.updated.length }} 更新)
+              <Sparkles :size="13" /> {{ tx(`本轮提取 (${latestTurn.extraction.created.length} 新增 · ${latestTurn.extraction.updated.length} 更新)`, `Extracted (${latestTurn.extraction.created.length} new · ${latestTurn.extraction.updated.length} updated)`) }}
             </div>
             <div
               v-if="latestTurn.extraction.created.length === 0 && latestTurn.extraction.updated.length === 0"
               class="muted-line"
             >
-              本轮未提取到新的长期记忆。
+              {{ tx('本轮未提取到新的长期记忆。', 'No new long-term memories extracted this turn.') }}
             </div>
             <div
               v-for="m in [...latestTurn.extraction.created, ...latestTurn.extraction.updated]"
@@ -399,9 +403,9 @@ onMounted(loadConversations);
           <!-- Retrieved memories -->
           <div class="inspector-section">
             <div class="section-head" style="justify-content: space-between">
-              <span>注入上下文的记忆 ({{ latestTurn.retrieval.memories.length }})</span>
+              <span>{{ tx('注入上下文的记忆', 'Injected Memories') }} ({{ latestTurn.retrieval.memories.length }})</span>
               <span v-if="latestTurn.retrieval.trace.queryIntent" class="chip chip-stmt" style="font-size: 10px">
-                {{ QUERY_INTENT_LABELS[latestTurn.retrieval.trace.queryIntent] }}
+                {{ tIntent(latestTurn.retrieval.trace.queryIntent) }}
               </span>
             </div>
 
@@ -416,15 +420,15 @@ onMounted(loadConversations);
                 :class="ent.ambiguous ? 'chip-warn' : 'chip-fact'"
                 style="font-size: 10px"
               >
-                {{ ent.canonicalName }}·{{ ent.matchedAlias }}{{ ent.ambiguous ? ' [歧义]' : '' }}
+                {{ ent.canonicalName }}·{{ ent.matchedAlias }}{{ ent.ambiguous ? tx(' [歧义]', ' [ambiguous]') : '' }}
               </span>
             </div>
 
             <div v-if="latestTurn.retrieval.memories.length === 0" class="muted-line">
               {{
                 latestTurn.retrieval.trace.noMatchReason
-                  ? NO_MATCH_LABELS[latestTurn.retrieval.trace.noMatchReason]
-                  : '相关性门槛已过滤无关记忆，本轮未注入长期记忆（同会话近期消息仍正常提供）。'
+                  ? tNoMatch(latestTurn.retrieval.trace.noMatchReason)
+                  : tx('相关性门槛已过滤无关记忆，本轮未注入长期记忆（同会话近期消息仍正常提供）。', 'Relevance gate filtered unrelated items; 0 memories injected.')
               }}
             </div>
             <div v-for="m in latestTurn.retrieval.memories" :key="m.id" class="trace-item">
@@ -444,7 +448,7 @@ onMounted(loadConversations);
                   style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px"
                 >
                   <span v-for="ch in cand.sourceChannels" :key="ch" class="chip chip-neutral" style="font-size: 10px">
-                    {{ SOURCE_CHANNEL_LABELS[ch] }}
+                    {{ tChannel(ch) }}
                   </span>
                 </div>
                 <div
@@ -453,7 +457,7 @@ onMounted(loadConversations);
                 >
                   <div v-for="ctx in cand.edgeContexts" :key="`${ctx.edgeId}-${ctx.eventId ?? 'none'}`" style="margin-bottom: 3px">
                     <span class="chip" :class="LIFECYCLE_META[ctx.lifecycleState].chipClass" style="font-size: 9.5px; margin-right: 4px">
-                      {{ LIFECYCLE_META[ctx.lifecycleState].label }}
+                      {{ tLifecycle(ctx.lifecycleState) }}
                     </span>
                     <span class="mono">{{ ctx.srcName }}—[{{ ctx.relationType }}]→{{ ctx.dstName }}</span>
                     <div v-if="ctx.quote" style="color: var(--ink-primary); font-style: italic; margin-top: 2px">

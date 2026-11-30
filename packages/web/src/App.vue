@@ -19,6 +19,7 @@ import {
 } from 'lucide-vue-next';
 import type { ModelRoutingConfig, ProviderId, User } from '@pme/shared';
 import { api, ApiError } from './api/client';
+import { useI18n } from './utils/i18n';
 import ChatWorkbenchView from './views/ChatWorkbenchView.vue';
 import MemoryCenterView from './views/MemoryCenterView.vue';
 import ProfileView from './views/ProfileView.vue';
@@ -69,19 +70,22 @@ const QUICK_MODELS: Array<{ provider: ProviderId; model: string; label: string }
   { provider: 'ollama', model: 'qwen2.5:1.5b', label: 'Ollama · Local (qwen2.5:1.5b)' },
 ];
 
+const { locale, toggleLocale, tx } = useI18n();
+
 const viewTitle = computed(() => {
-  const map: Record<ViewKey, string> = {
-    chat: 'AI 聊天工作台 · Chat Workbench',
-    profile: '个人画像 · Personal Profile',
-    timeline: '历史对话时间轴 · Episodic Timeline',
-    memories: '个人记忆管理中心 · Memory Registry',
-    graph: '交互式知识图谱 · Memory Graph',
-    retrieval: '记忆检索可视化 · Retrieval Lab',
-    consolidation: '记忆提取与巩固 · Consolidation',
-    models: '模型网关与成本监控 · Models & Spend',
-    privacy: '数据便携、隐私与 MCP · Privacy & MCP',
+  const map: Record<ViewKey, [string, string]> = {
+    chat: ['AI 聊天工作台 · Chat Workbench', 'Chat Workbench'],
+    profile: ['个人画像 · Personal Profile', 'Personal Profile'],
+    timeline: ['历史对话时间轴 · Episodic Timeline', 'Episodic Timeline'],
+    memories: ['个人记忆管理中心 · Memory Registry', 'Memory Registry'],
+    graph: ['交互式知识图谱 · Memory Graph', 'Interactive Memory Graph'],
+    retrieval: ['记忆检索可视化 · Retrieval Lab', 'Retrieval Lab'],
+    consolidation: ['记忆提取与巩固 · Consolidation', 'Memory Consolidation'],
+    models: ['模型网关与成本监控 · Models & Spend', 'Models & Spend'],
+    privacy: ['数据便携、隐私与 MCP · Privacy & MCP', 'Privacy, Backup & MCP'],
   };
-  return map[activeView.value];
+  const pair = map[activeView.value];
+  return locale.value === 'en' ? pair[1] : pair[0];
 });
 
 const currentQuickModelKey = computed(() => {
@@ -231,10 +235,15 @@ onMounted(async () => {
         <span>Personal Memory Engine</span>
         <span class="brand-tag">HWM-L1</span>
       </div>
-      <button class="btn btn-ghost btn-sm" @click="toggleTheme" title="切换深色/浅色模式">
-        <Sun v-if="theme === 'dark'" :size="15" />
-        <Moon v-else :size="15" />
-      </button>
+      <div style="display: flex; gap: 6px; align-items: center">
+        <button class="btn btn-ghost btn-sm mono" @click="toggleLocale" title="Switch Language">
+          {{ locale === 'en' ? '中文' : 'EN' }}
+        </button>
+        <button class="btn btn-ghost btn-sm" @click="toggleTheme" :title="tx('切换深色/浅色模式', 'Toggle Light/Dark Theme')">
+          <Sun v-if="theme === 'dark'" :size="15" />
+          <Moon v-else :size="15" />
+        </button>
+      </div>
     </div>
 
     <div class="auth-stage">
@@ -251,7 +260,12 @@ onMounted(async () => {
         </h1>
 
         <p class="hero-desc">
-          持续积累你的偏好、知识背景、人生经历与长期目标。无论切换 DeepSeek、Gemini、OpenAI、Claude、Workers AI 还是本地 Ollama，记忆始终完整继承、可溯源、受加密保护。
+          {{
+            tx(
+              '持续积累你的偏好、知识背景、人生经历与长期目标。无论切换 DeepSeek、Gemini、OpenAI、Claude、Workers AI 还是本地 Ollama，记忆始终完整继承、可溯源、受加密保护。',
+              'Continuously accumulate, structure, and verify your preferences, knowledge, projects, and relationships. Switch freely across DeepSeek, Gemini, OpenAI, Claude, Workers AI, or Ollama—your memory stays encrypted, traceable, and yours.',
+            )
+          }}
         </p>
 
         <!-- Animated Orbital Memory Constellation SVG -->
@@ -329,10 +343,10 @@ onMounted(async () => {
           <div class="auth-card-rim" aria-hidden="true" />
           <div class="auth-card-head">
             <div class="auth-card-title">
-              {{ authMode === 'login' ? '解锁你的个人记忆空间' : '初始化所有者空间' }}
+              {{ authMode === 'login' ? tx('解锁你的个人记忆空间', 'Unlock Your Memory Vault') : tx('初始化所有者空间', 'Initialize Owner Workspace') }}
             </div>
             <div class="auth-card-sub">
-              默认拒绝匿名访问 · PBKDF2-SHA256 · 服务端加密密钥库
+              {{ tx('默认拒绝匿名访问 · PBKDF2-SHA256 · 服务端加密密钥库', 'Default-Deny Auth · PBKDF2-SHA256 · AES-256-GCM Key Vault') }}
             </div>
           </div>
 
@@ -343,7 +357,7 @@ onMounted(async () => {
               :class="{ active: authMode === 'login' }"
               @click="authMode = 'login'; authError = ''"
             >
-              登录 · Sign In
+              {{ tx('登录 · Sign In', 'Sign In') }}
             </button>
             <button
               type="button"
@@ -351,7 +365,7 @@ onMounted(async () => {
               :class="{ active: authMode === 'register' }"
               @click="authMode = 'register'; authError = ''"
             >
-              注册 · Register
+              {{ tx('注册 · Register', 'Register') }}
             </button>
           </div>
 
@@ -376,18 +390,18 @@ onMounted(async () => {
                 required
                 :minlength="authMode === 'register' ? 12 : 1"
                 autocomplete="current-password"
-                placeholder="输入密码…"
+                :placeholder="tx('输入密码…', 'Enter password…')"
               />
             </label>
             <label v-if="authMode === 'register'" class="field-label">
-              <span>Bootstrap Secret <span style="color: var(--ink-muted)">(邀请保护密钥)</span></span>
-              <input v-model="authBootstrap" type="password" class="input auth-input" placeholder="输入服务器配置的邀请密钥" />
+              <span>Bootstrap Secret <span style="color: var(--ink-muted)">{{ tx('(邀请保护密钥)', '(optional invite key)') }}</span></span>
+              <input v-model="authBootstrap" type="password" class="input auth-input" :placeholder="tx('输入服务器配置的邀请密钥', 'Enter bootstrap secret if configured')" />
             </label>
 
             <div v-if="authError" class="alert-banner alert-warn">{{ authError }}</div>
 
             <button type="submit" class="btn btn-primary auth-submit-btn" :disabled="authSubmitting">
-              {{ authSubmitting ? 'Authenticating…' : authMode === 'register' ? '创建个人记忆空间' : '进入工作空间' }}
+              {{ authSubmitting ? 'Authenticating…' : authMode === 'register' ? tx('创建个人记忆空间', 'Create Memory Vault') : tx('进入工作空间', 'Enter Workspace') }}
             </button>
           </form>
 
@@ -427,40 +441,40 @@ onMounted(async () => {
         <div class="nav-group">
           <div class="nav-group-label">Workspace</div>
           <button class="nav-item" :class="{ active: activeView === 'chat' }" @click="selectView('chat')">
-            <span class="nav-item-left"><MessageSquare :size="14" /> AI 聊天工作台</span>
+            <span class="nav-item-left"><MessageSquare :size="14" /> {{ tx('AI 聊天工作台', 'Chat Workbench') }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'profile' }" @click="selectView('profile')">
-            <span class="nav-item-left"><UserIcon :size="14" /> 个人画像</span>
+            <span class="nav-item-left"><UserIcon :size="14" /> {{ tx('个人画像', 'Personal Profile') }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'timeline' }" @click="selectView('timeline')">
-            <span class="nav-item-left"><Clock :size="14" /> 对话时间轴</span>
+            <span class="nav-item-left"><Clock :size="14" /> {{ tx('对话时间轴', 'Episodic Timeline') }}</span>
           </button>
         </div>
 
         <div class="nav-group">
           <div class="nav-group-label">Memory Engine</div>
           <button class="nav-item" :class="{ active: activeView === 'memories' }" @click="selectView('memories')">
-            <span class="nav-item-left"><Database :size="14" /> 记忆管理中心</span>
-            <span v-if="pendingCount > 0" class="nav-badge" title="待确认推断">{{ pendingCount }}</span>
+            <span class="nav-item-left"><Database :size="14" /> {{ tx('记忆管理中心', 'Memory Registry') }}</span>
+            <span v-if="pendingCount > 0" class="nav-badge" :title="tx('待确认推断', 'Pending confirmation')">{{ pendingCount }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'graph' }" @click="selectView('graph')">
-            <span class="nav-item-left"><Network :size="14" /> 交互式知识图谱</span>
+            <span class="nav-item-left"><Network :size="14" /> {{ tx('交互式知识图谱', 'Memory Graph') }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'retrieval' }" @click="selectView('retrieval')">
-            <span class="nav-item-left"><Search :size="14" /> 记忆检索可视化</span>
+            <span class="nav-item-left"><Search :size="14" /> {{ tx('记忆检索可视化', 'Retrieval Lab') }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'consolidation' }" @click="selectView('consolidation')">
-            <span class="nav-item-left"><Activity :size="14" /> 提取与巩固记录</span>
+            <span class="nav-item-left"><Activity :size="14" /> {{ tx('提取与巩固记录', 'Consolidation') }}</span>
           </button>
         </div>
 
         <div class="nav-group">
           <div class="nav-group-label">Infrastructure</div>
           <button class="nav-item" :class="{ active: activeView === 'models' }" @click="selectView('models')">
-            <span class="nav-item-left"><Cpu :size="14" /> 模型配置与成本</span>
+            <span class="nav-item-left"><Cpu :size="14" /> {{ tx('模型配置与成本', 'Models & Spend') }}</span>
           </button>
           <button class="nav-item" :class="{ active: activeView === 'privacy' }" @click="selectView('privacy')">
-            <span class="nav-item-left"><Shield :size="14" /> 数据隐私与 MCP</span>
+            <span class="nav-item-left"><Shield :size="14" /> {{ tx('数据隐私与 MCP', 'Privacy & MCP') }}</span>
           </button>
         </div>
       </nav>
@@ -469,7 +483,7 @@ onMounted(async () => {
         <div class="mono" style="font-size: 11px; color: var(--ink-secondary); overflow: hidden; text-overflow: ellipsis">
           {{ user.email }}
         </div>
-        <button class="btn btn-ghost btn-sm" @click="handleLogout" title="退出登录">
+        <button class="btn btn-ghost btn-sm" @click="handleLogout" :title="tx('退出登录', 'Sign out')">
           <LogOut :size="13" />
         </button>
       </div>
@@ -488,7 +502,7 @@ onMounted(async () => {
           class="select mono quick-model-select"
           :value="currentQuickModelKey"
           @change="switchQuickModel"
-          title="切换对话模型（记忆完全共享继承）"
+          :title="tx('切换对话模型（记忆完全共享继承）', 'Switch chat model (memory is shared across all vendors)')"
         >
           <option v-if="hasCustomQuickModel && modelConfig" :value="currentQuickModelKey">
             {{ modelConfig.chat.provider }} · {{ modelConfig.chat.model }}
@@ -498,11 +512,15 @@ onMounted(async () => {
           </option>
         </select>
 
-        <span class="chip chip-neutral mono spend-pill" title="今日累计费用 / 每日上限">
+        <span class="chip chip-neutral mono spend-pill" :title="tx('今日累计费用 / 每日上限', 'Today spend / Daily USD cap')">
           ${{ todayUsd.toFixed(4) }} / ${{ user.dailyUsdLimit.toFixed(2) }}
         </span>
 
-        <button class="btn btn-ghost btn-sm" @click="toggleTheme" title="切换深色/浅色模式">
+        <button class="btn btn-ghost btn-sm mono" @click="toggleLocale" title="Switch Language">
+          {{ locale === 'en' ? '中文' : 'EN' }}
+        </button>
+
+        <button class="btn btn-ghost btn-sm" @click="toggleTheme" :title="tx('切换深色/浅色模式', 'Toggle Light/Dark Theme')">
           <Sun v-if="theme === 'dark'" :size="14" />
           <Moon v-else :size="14" />
         </button>

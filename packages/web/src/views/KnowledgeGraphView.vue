@@ -10,7 +10,10 @@ import type {
   MemoryEntityLink,
 } from '@pme/shared';
 import { api, ApiError, type GraphOverviewState } from '../api/client';
-import { formatEpoch, LIFECYCLE_META, REVIEW_ERROR_LABELS } from '../utils/traceLabels';
+import { formatEpoch, LIFECYCLE_META, tLifecycle, tReviewError } from '../utils/traceLabels';
+import { useI18n } from '../utils/i18n';
+
+const { locale, tx } = useI18n();
 
 const ENTITY_TYPES: GraphEntityType[] = [
   'person',
@@ -23,22 +26,22 @@ const ENTITY_TYPES: GraphEntityType[] = [
   'time',
 ];
 
-const STATE_OPTIONS: Array<{ value: GraphOverviewState; label: string }> = [
-  { value: 'active', label: '仅生效中' },
-  { value: 'with_history', label: '生效 + 已结束历史' },
-  { value: 'pending_confirmation', label: '仅待确认' },
-  { value: 'all', label: '全部可见状态' },
-];
+const STATE_OPTIONS = computed<Array<{ value: GraphOverviewState; label: string }>>(() => [
+  { value: 'active', label: tx('仅生效中', 'Active only') },
+  { value: 'with_history', label: tx('生效 + 已结束历史', 'Active + Ended history') },
+  { value: 'pending_confirmation', label: tx('仅待确认', 'Pending confirmation') },
+  { value: 'all', label: tx('全部可见状态', 'All visible states') },
+]);
 
-const TYPE_STYLES: Record<GraphEntityType, { from: string; to: string; glow: string; tag: string }> = {
-  person: { from: '#3b82f6', to: '#1d4ed8', glow: 'rgba(59,130,246,0.45)', tag: '人物' },
-  project: { from: '#10b981', to: '#047857', glow: 'rgba(16,185,129,0.45)', tag: '项目' },
-  goal: { from: '#f59e0b', to: '#b45309', glow: 'rgba(245,158,11,0.45)', tag: '目标' },
-  knowledge: { from: '#8b5cf6', to: '#5b21b6', glow: 'rgba(139,92,246,0.45)', tag: '知识' },
-  event: { from: '#ef4444', to: '#b91c1c', glow: 'rgba(239,68,68,0.45)', tag: '事件' },
-  place: { from: '#14b8a6', to: '#0f766e', glow: 'rgba(20,184,166,0.45)', tag: '地点' },
-  organization: { from: '#64748b', to: '#334155', glow: 'rgba(100,116,139,0.4)', tag: '组织' },
-  time: { from: '#94a3b8', to: '#475569', glow: 'rgba(148,163,184,0.4)', tag: '时间' },
+const TYPE_STYLES: Record<GraphEntityType, { from: string; to: string; glow: string; tag: string; enTag: string }> = {
+  person: { from: '#3b82f6', to: '#1d4ed8', glow: 'rgba(59,130,246,0.45)', tag: '人物', enTag: 'Person' },
+  project: { from: '#10b981', to: '#047857', glow: 'rgba(16,185,129,0.45)', tag: '项目', enTag: 'Project' },
+  goal: { from: '#f59e0b', to: '#b45309', glow: 'rgba(245,158,11,0.45)', tag: '目标', enTag: 'Goal' },
+  knowledge: { from: '#8b5cf6', to: '#5b21b6', glow: 'rgba(139,92,246,0.45)', tag: '知识', enTag: 'Knowledge' },
+  event: { from: '#ef4444', to: '#b91c1c', glow: 'rgba(239,68,68,0.45)', tag: '事件', enTag: 'Event' },
+  place: { from: '#14b8a6', to: '#0f766e', glow: 'rgba(20,184,166,0.45)', tag: '地点', enTag: 'Place' },
+  organization: { from: '#64748b', to: '#334155', glow: 'rgba(100,116,139,0.4)', tag: '组织', enTag: 'Org' },
+  time: { from: '#94a3b8', to: '#475569', glow: 'rgba(148,163,184,0.4)', tag: '时间', enTag: 'Time' },
 };
 
 const entities = ref<GraphEntity[]>([]);
@@ -207,8 +210,8 @@ async function selectEdge(
     if (reqId !== edgeReqSeq) return;
     errorMsg.value =
       err instanceof ApiError
-        ? (REVIEW_ERROR_LABELS[err.message] ?? err.message)
-        : '加载关系证据时间轴失败';
+        ? tReviewError(err.message)
+        : tx('加载关系证据时间轴失败', 'Failed to load edge evidence timeline');
   } finally {
     if (reqId === edgeReqSeq) {
       loadingEdge.value = false;
@@ -237,7 +240,7 @@ async function handleReviewEdge(decision: 'confirm' | 'reject') {
     }
   } catch (err) {
     if (err instanceof ApiError) {
-      const conflictText = REVIEW_ERROR_LABELS[err.message] ?? err.message;
+      const conflictText = tReviewError(err.message);
       if (err.status === 409) {
         await loadGraph();
         errorMsg.value = conflictText;
@@ -328,9 +331,9 @@ function edgeDash(state: EdgeLifecycleState): string | undefined {
 function edgeText(ed: GraphEdge): string {
   const suffix =
     ed.lifecycleState === 'ended'
-      ? ' · 已结束'
+      ? tx(' · 已结束', ' · ended')
       : ed.lifecycleState === 'pending_confirmation'
-        ? ' · 待确认'
+        ? tx(' · 待确认', ' · pending')
         : '';
   return `${ed.relationType}${suffix}`;
 }
@@ -469,12 +472,12 @@ onMounted(loadGraph);
         <select v-model="stateFilter" class="select" style="width: 170px" @change="loadGraph">
           <option v-for="opt in STATE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
         </select>
-        <select v-model="typeFilter" class="select" style="width: 150px" @change="loadGraph">
-          <option value="">全部实体类型</option>
-          <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ t }} · {{ TYPE_STYLES[t].tag }}</option>
+        <select v-model="typeFilter" class="select" style="width: 155px" @change="loadGraph">
+          <option value="">{{ tx('全部实体类型', 'All entity types') }}</option>
+          <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ locale === 'en' ? TYPE_STYLES[t].enTag : `${t} · ${TYPE_STYLES[t].tag}` }}</option>
         </select>
-        <button class="btn" @click="loadGraph"><RefreshCw :size="13" /> 刷新图谱</button>
-        <button class="btn" @click="autoArrange"><Sparkles :size="13" /> 重新排布</button>
+        <button class="btn" @click="loadGraph"><RefreshCw :size="13" /> {{ tx('刷新图谱', 'Refresh') }}</button>
+        <button class="btn" @click="autoArrange"><Sparkles :size="13" /> {{ tx('重新排布', 'Auto Layout') }}</button>
         <span class="mono" style="margin-left: auto; font-size: 12px; color: var(--ink-secondary)">
           {{ entities.length }} nodes · {{ edges.length }} edges · {{ links.length }} links
         </span>
@@ -482,7 +485,7 @@ onMounted(loadGraph);
     </div>
 
     <div v-if="truncated" class="alert-banner" style="margin-bottom: 12px; font-size: 12px">
-      当前子图已达展示上限，部分节点或边未全部绘制；可通过实体类型或状态筛选缩小范围。
+      {{ tx('当前子图已达展示上限，部分节点或边未全部绘制；可通过实体类型或状态筛选缩小范围。', 'Subgraph reached display cap. Filter by entity type or state to narrow the view.') }}
     </div>
     <div v-if="noticeMsg" class="alert-banner alert-ok" style="margin-bottom: 12px">{{ noticeMsg }}</div>
     <div v-if="errorMsg" class="alert-banner alert-warn" style="margin-bottom: 12px">{{ errorMsg }}</div>
@@ -491,11 +494,11 @@ onMounted(loadGraph);
       <!-- Interactive Neural Constellation Canvas -->
       <div class="panel canvas-panel">
         <div class="panel-header canvas-header">
-          <span class="panel-title">个人记忆星图画布（滚轮缩放 · 拖拽平移/节点 · 点击连线看证据）</span>
+          <span class="panel-title">{{ tx('个人记忆星图画布（滚轮缩放 · 拖拽平移/节点 · 点击连线看证据）', 'Neural Memory Constellation (Scroll to zoom · Drag to pan · Click edge for evidence)') }}</span>
           <span class="legend-strip mono">
-            <span style="color: #38bdf8">━━ 生效</span>
-            <span style="color: #94a3b8">╌╌ 已结束</span>
-            <span style="color: #f59e0b">╌╌ 待确认</span>
+            <span style="color: #38bdf8">━━ {{ tx('生效', 'Active') }}</span>
+            <span style="color: #94a3b8">╌╌ {{ tx('已结束', 'Ended') }}</span>
+            <span style="color: #f59e0b">╌╌ {{ tx('待确认', 'Pending') }}</span>
           </span>
         </div>
         <div class="svg-wrap">
@@ -711,17 +714,17 @@ onMounted(loadGraph);
         <!-- Edge Detail & Evidence Timeline -->
         <div v-if="selectedEdgeId" class="panel">
           <div class="panel-header" style="display: flex; justify-content: space-between; align-items: center">
-            <span class="panel-title">关系详情与证据时间轴</span>
-            <button class="btn btn-sm" @click="clearEdgeSelection">关闭</button>
+            <span class="panel-title">{{ tx('关系详情与证据时间轴', 'Edge Detail & Evidence Timeline') }}</span>
+            <button class="btn btn-sm" @click="clearEdgeSelection">{{ tx('关闭', 'Close') }}</button>
           </div>
           <div class="panel-body">
             <div v-if="loadingEdge && !selectedEdgeDetail" style="color: var(--ink-muted); font-size: 12px">
-              正在加载关系证据时间轴…
+              {{ tx('正在加载关系证据时间轴…', 'Loading evidence timeline…') }}
             </div>
             <div v-else-if="selectedEdgeDetail" style="display: flex; flex-direction: column; gap: 10px">
               <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center">
                 <span class="chip" :class="LIFECYCLE_META[selectedEdgeDetail.lifecycleState].chipClass">
-                  {{ LIFECYCLE_META[selectedEdgeDetail.lifecycleState].label }}
+                  {{ tLifecycle(selectedEdgeDetail.lifecycleState) }}
                 </span>
                 <span class="chip chip-neutral mono">v{{ selectedEdgeDetail.version }}</span>
                 <span class="chip chip-neutral mono">conf {{ selectedEdgeDetail.confidence.toFixed(2) }}</span>
@@ -732,8 +735,8 @@ onMounted(loadGraph);
               </div>
 
               <div class="meta-grid mono">
-                <div><Clock :size="11" /> 生效时间：{{ formatEpoch(selectedEdgeDetail.validFrom) }}</div>
-                <div><Clock :size="11" /> 结束时间：{{ selectedEdgeDetail.validUntil ? formatEpoch(selectedEdgeDetail.validUntil) : '至今 / 未知' }}</div>
+                <div><Clock :size="11" /> {{ tx('生效时间：', 'Valid From: ') }}{{ formatEpoch(selectedEdgeDetail.validFrom) }}</div>
+                <div><Clock :size="11" /> {{ tx('结束时间：', 'Valid Until: ') }}{{ selectedEdgeDetail.validUntil ? formatEpoch(selectedEdgeDetail.validUntil) : tx('至今 / 未知', 'Present / Open') }}</div>
               </div>
 
               <!-- Pending confirmation actions -->
@@ -746,27 +749,27 @@ onMounted(loadGraph);
                   :disabled="reviewingEdge"
                   @click="handleReviewEdge('confirm')"
                 >
-                  <Check :size="12" /> 确认关系
+                  <Check :size="12" /> {{ tx('确认关系', 'Confirm') }}
                 </button>
                 <button
                   class="btn btn-sm btn-danger"
                   :disabled="reviewingEdge"
                   @click="handleReviewEdge('reject')"
                 >
-                  <X :size="12" /> 拒绝候选
+                  <X :size="12" /> {{ tx('拒绝候选', 'Reject') }}
                 </button>
               </div>
 
               <!-- Evidence Events Timeline -->
               <div>
-                <div class="sub-label">原话证据时间轴 ({{ edgeEvents.length }})</div>
+                <div class="sub-label">{{ tx('原话证据时间轴', 'VERBATIM EVIDENCE TIMELINE') }} ({{ edgeEvents.length }})</div>
                 <div v-if="edgeEvents.length === 0" style="font-size: 12px; color: var(--ink-muted)">
-                  该关系边暂无逐字原话事件（可能是早期手工建边或旧版迁移数据）。
+                  {{ tx('该关系边暂无逐字原话事件（可能是早期手工建边或旧版迁移数据）。', 'No verbatim evidence events recorded (manual edge or legacy migration).') }}
                 </div>
                 <div v-for="evt in edgeEvents" :key="evt.id" class="event-card">
                   <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
                     <span class="chip" :class="evt.eventType === 'end' ? 'chip-warn' : 'chip-fact'">
-                      {{ evt.eventType === 'end' ? '结束关系 (end)' : '确立/佐证 (assert)' }}
+                      {{ evt.eventType === 'end' ? tx('结束关系 (end)', 'Ended (end)') : tx('确立/佐证 (assert)', 'Asserted (assert)') }}
                     </span>
                     <span class="mono" style="font-size: 11px; color: var(--ink-muted)">
                       {{ formatEpoch(evt.createdAt) }}
@@ -774,7 +777,7 @@ onMounted(loadGraph);
                   </div>
                   <blockquote class="event-quote">“{{ evt.quote }}”</blockquote>
                   <div class="mono" style="font-size: 11px; color: var(--ink-secondary)">
-                    来源记忆：{{ edgeMemoryTitles[evt.memoryId] ?? evt.memoryId }} (v{{ evt.memoryVersion }})
+                    {{ tx('来源记忆：', 'Memory: ') }}{{ edgeMemoryTitles[evt.memoryId] ?? evt.memoryId }} (v{{ evt.memoryVersion }})
                   </div>
                 </div>
                 <button
@@ -784,7 +787,7 @@ onMounted(loadGraph);
                   :disabled="loadingEdge"
                   @click="selectEdge(selectedEdgeDetail.id, edgeNextCursor)"
                 >
-                  {{ loadingEdge ? '加载中…' : '加载更多证据事件' }}
+                  {{ loadingEdge ? tx('加载中…', 'Loading…') : tx('加载更多证据事件', 'Load more events') }}
                 </button>
               </div>
             </div>
@@ -793,25 +796,25 @@ onMounted(loadGraph);
 
         <!-- Node Detail -->
         <div v-else class="panel">
-          <div class="panel-header"><span class="panel-title">节点详情与多跳关联</span></div>
+          <div class="panel-header"><span class="panel-title">{{ tx('节点详情与多跳关联', 'Node Detail & Multi-Hop Links') }}</span></div>
           <div class="panel-body">
             <div v-if="!selectedEntity" style="color: var(--ink-muted); font-size: 12px">
-              点击左侧节点或连线查看详情与原话证据。
+              {{ tx('点击左侧节点或连线查看详情与原话证据。', 'Click any node or edge on the canvas to inspect provenance.') }}
             </div>
             <div v-else style="display: flex; flex-direction: column; gap: 10px">
               <div>
-                <span class="chip chip-stmt">{{ selectedEntity.entityType }} · {{ TYPE_STYLES[selectedEntity.entityType].tag }}</span>
+                <span class="chip chip-stmt">{{ selectedEntity.entityType }} · {{ locale === 'en' ? TYPE_STYLES[selectedEntity.entityType].enTag : TYPE_STYLES[selectedEntity.entityType].tag }}</span>
                 <h3 style="margin: 6px 0 2px; font-size: 15px">{{ selectedEntity.canonicalName }}</h3>
                 <div v-if="selectedEntity.aliases?.length" class="mono" style="font-size: 11px; color: var(--ink-muted); margin-bottom: 4px">
-                  别名：{{ selectedEntity.aliases.join(' / ') }}
+                  {{ tx('别名：', 'Aliases: ') }}{{ selectedEntity.aliases.join(' / ') }}
                 </div>
                 <div style="font-size: 12px; color: var(--ink-secondary)">
-                  {{ selectedEntity.summary || '暂无摘要' }}
+                  {{ selectedEntity.summary || tx('暂无摘要', 'No summary yet') }}
                 </div>
               </div>
 
               <div>
-                <div class="sub-label">关联边 ({{ selectedEdges.length }} · 点击查看证据)</div>
+                <div class="sub-label">{{ tx(`关联边 (${selectedEdges.length} · 点击查看证据)`, `CONNECTED EDGES (${selectedEdges.length} · CLICK FOR EVIDENCE)`) }}</div>
                 <button
                   v-for="ed in selectedEdges"
                   :key="ed.id"
@@ -821,13 +824,13 @@ onMounted(loadGraph);
                 >
                   <span>{{ entityName(ed.srcEntityId) }} —[{{ ed.relationType }}]→ {{ entityName(ed.dstEntityId) }}</span>
                   <span class="chip" :class="LIFECYCLE_META[ed.lifecycleState].chipClass" style="font-size: 10px">
-                    {{ LIFECYCLE_META[ed.lifecycleState].label }}
+                    {{ tLifecycle(ed.lifecycleState) }}
                   </span>
                 </button>
               </div>
 
               <div>
-                <div class="sub-label">关联语义记忆 ({{ selectedMemoryIds.length }})</div>
+                <div class="sub-label">{{ tx('关联语义记忆', 'LINKED MEMORIES') }} ({{ selectedMemoryIds.length }})</div>
                 <div v-for="mid in selectedMemoryIds" :key="mid" style="font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--border-subtle)">
                   {{ memoryTitles[mid] ?? mid }}
                 </div>
@@ -838,29 +841,29 @@ onMounted(loadGraph);
 
         <!-- Quick Add -->
         <div class="panel">
-          <div class="panel-header"><span class="panel-title">手动补充实体与关系</span></div>
+          <div class="panel-header"><span class="panel-title">{{ tx('手动补充实体与关系', 'Add Entity or Relation') }}</span></div>
           <div class="panel-body" style="display: flex; flex-direction: column; gap: 8px">
             <div style="display: flex; gap: 6px">
               <select v-model="newType" class="select" style="width: 120px">
-                <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ t }} · {{ TYPE_STYLES[t].tag }}</option>
+                <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ locale === 'en' ? TYPE_STYLES[t].enTag : `${t} · ${TYPE_STYLES[t].tag}` }}</option>
               </select>
-              <input v-model="newName" class="input" placeholder="实体名（如 星桥）" />
+              <input v-model="newName" class="input" :placeholder="tx('实体名（如 星桥）', 'Entity name (e.g. Starbridge)')" />
             </div>
-            <input v-model="newSummary" class="input" placeholder="简短说明（可选）" />
-            <button class="btn btn-sm" @click="handleAddEntity"><Plus :size="12" /> 添加节点</button>
+            <input v-model="newSummary" class="input" :placeholder="tx('简短说明（可选）', 'Short description (optional)')" />
+            <button class="btn btn-sm" @click="handleAddEntity"><Plus :size="12" /> {{ tx('添加节点', 'Add Node') }}</button>
 
             <hr style="border: 0; border-top: 1px solid var(--border-subtle); width: 100%; margin: 4px 0" />
 
             <select v-model="edgeSrc" class="select">
-              <option value="">起点实体…</option>
+              <option value="">{{ tx('起点实体…', 'Source entity…') }}</option>
               <option v-for="e in entities" :key="e.id" :value="e.id">{{ e.canonicalName }} ({{ e.entityType }})</option>
             </select>
-            <input v-model="edgeRel" class="input mono" placeholder="关系名（如 member_of）" />
+            <input v-model="edgeRel" class="input mono" :placeholder="tx('关系名（如 member_of）', 'Relation type (e.g. member_of)')" />
             <select v-model="edgeDst" class="select">
-              <option value="">终点实体…</option>
+              <option value="">{{ tx('终点实体…', 'Target entity…') }}</option>
               <option v-for="e in entities" :key="e.id" :value="e.id">{{ e.canonicalName }} ({{ e.entityType }})</option>
             </select>
-            <button class="btn btn-sm btn-primary" @click="handleAddEdge"><Plus :size="12" /> 建立关系边</button>
+            <button class="btn btn-sm btn-primary" @click="handleAddEdge"><Plus :size="12" /> {{ tx('建立关系边', 'Create Edge') }}</button>
           </div>
         </div>
       </div>
