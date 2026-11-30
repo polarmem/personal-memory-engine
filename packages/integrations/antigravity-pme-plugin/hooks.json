@@ -1,0 +1,18 @@
+{
+  "pme-memory-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/pme_hook.py pre_invocation",
+        "timeout": 6
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/pme_hook.py stop",
+        "timeout": 8
+      }
+    ]
+  }
+}

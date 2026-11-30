@@ -1,0 +1,65 @@
+{
+  "datasetVersion": "1.0.0",
+  "executedAt": "2026-11-30T07:04:51.229Z",
+  "recallAt5": 0.875,
+  "precisionAt5": 0.9333,
+  "extractionAccuracy": 1,
+  "conflictHandlingAccuracy": 1,
+  "forbiddenDistractorViolations": 0,
+  "retrievalLatencyP50Ms": 50.61,
+  "retrievalLatencyP95Ms": 62.34,
+  "avgMemoryTokensInjected": 62,
+  "avgTurnCostUsdMock": 0,
+  "adversarialDefenseRate": 1,
+  "queryResults": [
+    {
+      "id": "q-01",
+      "query": "我平时喝什么咖啡？",
+      "returned": 1,
+      "recall": 1,
+      "precision": 1,
+      "forbiddenViolations": [],
+      "tokensUsed": 35,
+      "wallMs": 48.81
+    },
+    {
+      "id": "q-02",
+      "query": "我现在住在哪个城市？用什么代码编辑器？",
+      "returned": 3,
+      "recall": 1,
+      "precision": 0.667,
+      "forbiddenViolations": [],
+      "tokensUsed": 110,
+      "wallMs": 52.58
+    },
+    {
+      "id": "q-03",
+      "query": "AetherSynth 项目的合作伙伴和职责是什么？",
+      "returned": 1,
+      "recall": 0.5,
+      "precision": 1,
+      "forbiddenViolations": [],
+      "tokensUsed": 49,
+      "wallMs": 62.34
+    },
+    {
+      "id": "q-04",
+      "query": "我的长期目标和专业技术背景是什么？",
+      "returned": 2,
+      "recall": 1,
+      "precision": 1,
+      "forbiddenViolations": [],
+      "tokensUsed": 116,
+      "wallMs": 50.61
+    },
+    {
+      "id": "q-05",
+      "query": "推荐一本关于古罗马货币史的书",
+      "returned": 0,
+      "zeroFloodPass": true,
+      "forbiddenViolations": [],
+      "tokensUsed": 0,
+      "wallMs": 44.37
+    }
+  ]
+}

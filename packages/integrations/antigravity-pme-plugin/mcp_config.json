@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "pme-memory-sync": {
+      "command": "python",
+      "args": [
+        "scripts/pme_mcp_bridge.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

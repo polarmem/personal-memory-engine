@@ -1,0 +1,19 @@
+{
+  "name": "personal-memory-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@9.6.4",
+  "engines": { "node": "20.0.0", "npm": "9.6.4" },
+  "workspaces": ["packages/shared", "packages/worker", "packages/web"],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "vitest run --exclude eval/**",
+    "build": "npm run typecheck && npm run build --workspaces --if-present",
+    "eval": "vitest run eval/",
+    "dev:worker": "npm run dev -w @pme/worker",
+    "dev:web": "npm run dev -w @pme/web",
+    "db:migrate:local": "npm run db:migrate:local -w @pme/worker"
+  },
+  "devDependencies": { "typescript": "5.6.3", "vitest": "2.1.8", "vite": "5.4.11" }
+}

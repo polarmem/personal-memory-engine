@@ -1,0 +1,34 @@
+name = "pme"
+main = "src/index.ts"
+compatibility_date = "2024-12-18"
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+
+[vars]
+PME_ALLOW_REGISTRATION = "true"
+PME_ALLOWED_ORIGINS = "http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8787,http://localhost:8787"
+PME_DEFAULT_DAILY_USD_LIMIT = "2.0"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pme-prod"
+# Replace with your own D1 database_id from: npx wrangler d1 create pme-prod
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+[triggers]
+crons = ["0 19 * * *"]
+
+# Optional Cloudflare Free Tier bindings (uncomment after remote provisioning):
+# [[vectorize]]
+# binding = "VECTORIZE"
+# index_name = "pme-memories"
+#
+# [[r2_buckets]]
+# binding = "BACKUP_BUCKET"
+# bucket_name = "pme-backups"
