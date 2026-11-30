@@ -6,6 +6,18 @@ PME continuously accumulates, structures, verifies, and retrieves personal conte
 
 ---
 
+## Interface Showcase
+
+> All screenshots below use 100% synthetic demo data.
+
+| Neural Constellation Knowledge Graph & Evidence Timeline | Multi-Model Chat Workbench & Live Retrieval Inspector |
+| :---: | :---: |
+| ![Knowledge Graph & Temporal Evidence Timeline](./docs/screenshots/knowledge-graph.png) | ![Chat Workbench & Live Retrieval Inspector](./docs/screenshots/chat-workbench.png) |
+| **Memory Registry & Provenance Version History** | **Orbital Constellation Sign-In Gate** |
+| ![Memory Registry & Provenance](./docs/screenshots/memory-center.png) | ![Orbital Constellation Login](./docs/screenshots/login.png) |
+
+---
+
 ## System Architecture Overview
 
 ```mermaid
