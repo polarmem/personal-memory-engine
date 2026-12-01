@@ -63,6 +63,34 @@ const edgeEntityNames = ref<Record<string, string>>({});
 const loadingEdge = ref(false);
 const reviewingEdge = ref(false);
 const errorMsg = ref('');
+const entityQuery = ref('');
+const entityEdit = ref<{ id: string; name: string; aliases: string; summary: string; type: GraphEntityType } | null>(null);
+const editingEntity = ref(false);
+
+function beginEntityEdit(entity: GraphEntity) {
+  entityEdit.value = { id: entity.id, name: entity.canonicalName, aliases: entity.aliases.join(' / '), summary: entity.summary, type: entity.entityType };
+}
+
+async function changeEntity(entity: GraphEntity, remove = false) {
+  const draft = entityEdit.value;
+  if (editingEntity.value || (!remove && draft?.id !== entity.id)) return;
+  if (remove && !window.confirm(tx('删除此实体以及它的关系和图谱链接？原始记忆仍保留。', 'Delete this entity, its relationships and graph links? The source memories are kept.'))) return;
+  editingEntity.value = true;
+  errorMsg.value = '';
+  try {
+    if (remove) await api.deleteGraphEntity(entity.id);
+    else if (draft) await api.updateGraphEntity(entity.id, {
+      canonicalName: draft.name.trim(), entityType: draft.type, summary: draft.summary,
+      aliases: draft.aliases.split(/[、，,/\n]/u).map(alias => alias.trim()).filter(Boolean),
+    });
+    entityEdit.value = null;
+    await loadGraph();
+  } catch (cause) {
+    errorMsg.value = cause instanceof ApiError ? cause.message : tx('修改实体失败', 'Could not change entity');
+  } finally {
+    editingEntity.value = false;
+  }
+}
 const noticeMsg = ref('');
 
 // Quick add entity/edge
@@ -136,6 +164,7 @@ async function loadGraph() {
     const res = await api.getGraph({
       entityType: typeFilter.value || undefined,
       state: stateFilter.value,
+      query: entityQuery.value.trim() || undefined,
     });
     if (reqId !== graphReqSeq) return;
     entities.value = res.entities;
@@ -476,6 +505,10 @@ onMounted(loadGraph);
           <option value="">{{ tx('全部实体类型', 'All entity types') }}</option>
           <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ locale === 'en' ? TYPE_STYLES[t].enTag : `${t} · ${TYPE_STYLES[t].tag}` }}</option>
         </select>
+        <form style="display: flex; gap: 6px" @submit.prevent="loadGraph">
+          <input v-model="entityQuery" class="input" maxlength="128" :aria-label="tx('实体名称或别名', 'Entity name or alias')" :placeholder="tx('搜索实体或别名', 'Search entities or aliases')" />
+          <button class="btn">{{ tx('查找', 'Find') }}</button>
+        </form>
         <button class="btn" @click="loadGraph"><RefreshCw :size="13" /> {{ tx('刷新图谱', 'Refresh') }}</button>
         <button class="btn" @click="autoArrange"><Sparkles :size="13" /> {{ tx('重新排布', 'Auto Layout') }}</button>
         <span class="mono" style="margin-left: auto; font-size: 12px; color: var(--ink-secondary)">
@@ -810,6 +843,27 @@ onMounted(loadGraph);
                 </div>
                 <div style="font-size: 12px; color: var(--ink-secondary)">
                   {{ selectedEntity.summary || tx('暂无摘要', 'No summary yet') }}
+                </div>
+              </div>
+
+              <div>
+                <form v-if="entityEdit?.id === selectedEntity.id" style="display: grid; gap: 6px" @submit.prevent="changeEntity(selectedEntity)">
+                  <label>{{ tx('名称', 'Name') }} <input v-model="entityEdit.name" class="input" required maxlength="256" /></label>
+                  <label>{{ tx('类型', 'Type') }}
+                    <select v-model="entityEdit.type" class="select">
+                      <option v-for="type in ENTITY_TYPES" :key="type" :value="type">{{ type }}</option>
+                    </select>
+                  </label>
+                  <label>{{ tx('别名，用逗号分隔', 'Aliases, comma separated') }} <input v-model="entityEdit.aliases" class="input" /></label>
+                  <label>{{ tx('摘要', 'Summary') }} <textarea v-model="entityEdit.summary" class="input" maxlength="4000" /></label>
+                  <div style="display: flex; gap: 6px">
+                    <button class="btn btn-primary btn-sm" :disabled="editingEntity || !entityEdit.name.trim()">{{ tx('保存', 'Save') }}</button>
+                    <button type="button" class="btn btn-sm" :disabled="editingEntity" @click="entityEdit = null">{{ tx('取消', 'Cancel') }}</button>
+                  </div>
+                </form>
+                <div v-else-if="selectedEntity.entityType !== 'person' || selectedEntity.canonicalName !== 'Owner'" style="display: flex; gap: 6px">
+                  <button class="btn btn-sm" :disabled="editingEntity" @click="beginEntityEdit(selectedEntity)">{{ tx('编辑实体', 'Edit entity') }}</button>
+                  <button class="btn btn-danger btn-sm" :disabled="editingEntity" @click="changeEntity(selectedEntity, true)">{{ tx('删除实体', 'Delete entity') }}</button>
                 </div>
               </div>
 

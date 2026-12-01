@@ -48,29 +48,35 @@ function limitTo(n: number, max: number) { return Number.isFinite(n) ? Math.max(
 class D1VectorFallbackAdapter {
   constructor(private readonly db: D1Database) {}
   async query(p: Search, query: Float32Array, k: number, reason: string | null): Promise<VectorSearchOutput> {
-    const budget = limitTo(p.maxPayloadBytes ?? 1_048_576,Number.MAX_SAFE_INTEGER);
-    // Materialize identities and sizes first. The CASE prevents BLOB transfer on
-    // overflow, and a single statement keeps the size check and reads in one snapshot.
-    const result = await this.db.prepare(`WITH selected AS MATERIALIZED (
-      SELECT v.rowid AS rid,length(v.vector) AS size FROM memory_vectors AS unused WHERE 0
-    ), candidates AS MATERIALIZED (
-      SELECT v.rowid AS rid,length(v.vector) AS size ${visible} AND v.dimensions=?3
-      AND (?4 IS NULL OR v.memory_id IN (SELECT value FROM json_each(?4)))
-      ORDER BY v.updated_at DESC,v.memory_id LIMIT 200
-    ), budget AS (SELECT coalesce(sum(size),0) AS total FROM candidates)
-    SELECT v.memory_id AS memoryId,v.memory_version AS memoryVersion,
-      CASE WHEN budget.total<=?5 THEN v.vector END AS vector FROM candidates c JOIN memory_vectors v ON v.rowid=c.rid CROSS JOIN budget`
-      .replace(/WITH selected AS MATERIALIZED \([\s\S]*?\), candidates/, 'WITH candidates'))
-      .bind(p.userId,p.embeddingSpaceId,query.length,p.candidateIds ? JSON.stringify(p.candidateIds) : null,budget)
-      .all<{ memoryId: string; memoryVersion: number; vector: ArrayBuffer | number[] | null }>();
+    const budget = limitTo(p.maxPayloadBytes ?? 1_048_576, Number.MAX_SAFE_INTEGER);
+    const pageSize = Math.min(200, Math.floor(budget / (query.length * Float32Array.BYTES_PER_ELEMENT)));
+    if (pageSize < 1) return none('vector_byte_budget_exceeded');
+    const maxCandidates = Math.min(1000, pageSize * 5);
+    const candidateIds = p.candidateIds ? JSON.stringify(p.candidateIds) : null;
     const hits: VectorHit[] = [];
-    for (const row of result.results) {
-      if (row.vector === null) return none('vector_byte_budget_exceeded');
-      const score = cosineSimilarityNormalized(query,littleEndianBytesToFloat32(bytes(row.vector)));
-      hits.push({ memoryId: row.memoryId, memoryVersion: row.memoryVersion, score });
+    let exhausted = false;
+    for (let offset = 0; offset < maxCandidates; offset += pageSize) {
+      const result = await this.db.prepare(`SELECT v.memory_id AS memoryId, v.memory_version AS memoryVersion, v.vector
+        ${visible} AND v.dimensions=?3 AND (?4 IS NULL OR v.memory_id IN (SELECT value FROM json_each(?4)))
+        ORDER BY v.updated_at DESC,v.memory_id LIMIT ?5 OFFSET ?6`)
+        .bind(p.userId, p.embeddingSpaceId, query.length, candidateIds, pageSize, offset)
+        .all<{ memoryId: string; memoryVersion: number; vector: ArrayBuffer | number[] }>();
+      for (const row of result.results) {
+        const vector = littleEndianBytesToFloat32(bytes(row.vector));
+        const score = cosineSimilarityNormalized(query, vector);
+        hits.push({ memoryId: row.memoryId, memoryVersion: row.memoryVersion, score });
+      }
+      if (result.results.length < pageSize) {
+        exhausted = true;
+        break;
+      }
     }
-    hits.sort((a,b) => b.score-a.score || a.memoryId.localeCompare(b.memoryId));
-    return { hits: hits.slice(0,k), backend: 'd1', degradationReason: reason };
+    hits.sort((a, b) => b.score - a.score || a.memoryId.localeCompare(b.memoryId));
+    const limited = !exhausted && await this.db.prepare(`SELECT 1 ${visible}
+      AND v.dimensions=?3 AND (?4 IS NULL OR v.memory_id IN (SELECT value FROM json_each(?4)))
+      ORDER BY v.updated_at DESC,v.memory_id LIMIT 1 OFFSET ?5`)
+      .bind(p.userId, p.embeddingSpaceId, query.length, candidateIds, maxCandidates).first();
+    return { hits: hits.slice(0, k), backend: 'd1', degradationReason: limited ? 'd1_vector_scan_limit' : reason };
   }
 }
 export async function queryVectors(db: D1Database, env: WorkerEnv, p: Search): Promise<VectorSearchOutput> {

@@ -4,6 +4,7 @@
  */
 
 import { Hono } from 'hono';
+import { z } from 'zod';
 import {
   confirmMemorySchema,
   consolidationOptionsSchema,
@@ -12,6 +13,7 @@ import {
   createMemorySchema,
   deleteMemorySchema,
   estimateTokens,
+  entityTypeSchema,
   loginSchema,
   registerSchema,
   retrieveSchema,
@@ -73,7 +75,7 @@ import {
   VersionConflictError,
 } from './memory/store.js';
 import { upsertGraphEdge, upsertGraphEntity } from './memory/graph.js';
-import { GraphError, readGraph, reviewEdge } from './memory/temporal.js';
+import { GraphError, nameStatements, readGraph, reviewEdge } from './memory/temporal.js';
 import { reviewGraphEdgeSchema } from '@pme/shared';
 import { extractAndStoreFromEpisode, getUserProfile, retrieveMemories } from './memory/retrieval.js';
 import { listConsolidationRuns, runConsolidation } from './memory/consolidation.js';
@@ -97,7 +99,7 @@ export function createApp() {
     c.json({
       ok: true,
       service: 'personal-memory-engine',
-      version: '0.1.0',
+      version: '0.1.1',
       workersAi: Boolean(c.env.AI),
       vectorize: Boolean(c.env.VECTORIZE),
       timestamp: Date.now(),
@@ -671,6 +673,50 @@ export function createApp() {
       aliases: body.aliases,
     });
     return c.json({ entity }, 201);
+  });
+
+  api.patch('/graph/entities/:id', requireScope('memory:write'), async (c) => {
+    const auth = c.get('auth')!;
+    if (auth.actorType !== 'user') return c.json({ error: 'forbidden' }, 403);
+    const parsed = z.object({
+      canonicalName: z.string().trim().min(1).max(256),
+      entityType: entityTypeSchema,
+      aliases: z.array(z.string().trim().min(1).max(256)).max(128),
+      summary: z.string().trim().max(4000),
+    }).strict().safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    const db = c.env.DB;
+    const id = c.req.param('id');
+    const { canonicalName, entityType, summary } = parsed.data;
+    if (entityType === 'person' && canonicalName.toLowerCase() === 'owner') return c.json({ error: 'reserved_name' }, 409);
+    const aliases = [...new Set(parsed.data.aliases)];
+    const [result] = await db.batch([
+      db.prepare(`UPDATE graph_entities AS e SET canonical_name=?,entity_type=?,aliases_json=?,summary=?,updated_at=?
+        WHERE e.user_id=? AND e.id=? AND NOT (e.entity_type='person' AND e.canonical_name='Owner')
+        AND NOT EXISTS (SELECT 1 FROM graph_entities conflict
+          WHERE conflict.user_id=e.user_id AND conflict.entity_type=? AND conflict.canonical_name=? AND conflict.id<>e.id)`)
+        .bind(canonicalName, entityType, JSON.stringify(aliases), summary, Date.now(), auth.userId, id, entityType, canonicalName),
+      ...nameStatements(db, auth.userId, id),
+    ]);
+    if (!result?.meta.changes) {
+      const existing = await db.prepare('SELECT 1 FROM graph_entities WHERE user_id=? AND id=?').bind(auth.userId, id).first();
+      return existing ? c.json({ error: 'reserved_or_duplicate_entity' }, 409) : c.json({ error: 'not_found' }, 404);
+    }
+    return c.json({ ok: true });
+  });
+
+  api.delete('/graph/entities/:id', requireScope('memory:delete'), async (c) => {
+    const auth = c.get('auth')!;
+    if (auth.actorType !== 'user') return c.json({ error: 'forbidden' }, 403);
+    const db = c.env.DB;
+    const id = c.req.param('id');
+    const deleted = await db.prepare(`DELETE FROM graph_entities WHERE user_id=? AND id=?
+      AND NOT (entity_type='person' AND canonical_name='Owner')`).bind(auth.userId, id).run();
+    if (!deleted.meta.changes) {
+      const existing = await db.prepare('SELECT 1 FROM graph_entities WHERE user_id=? AND id=?').bind(auth.userId, id).first();
+      return existing ? c.json({ error: 'reserved_entity' }, 409) : c.json({ error: 'not_found' }, 404);
+    }
+    return c.json({ ok: true });
   });
 
   api.post('/graph/edges', requireScope('memory:write'), async (c) => {

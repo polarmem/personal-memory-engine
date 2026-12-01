@@ -1,6 +1,6 @@
 {
   "name": "@pme/worker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "db:migrate:local": "wrangler d1 migrations apply pme-local --local"
   },
   "dependencies": {
-    "@pme/shared": "0.1.0",
+    "@pme/shared": "0.1.1",
     "hono": "4.6.14",
     "zod": "3.24.1"
   },

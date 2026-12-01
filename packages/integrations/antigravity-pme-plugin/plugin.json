@@ -1,7 +1,7 @@
 {
   "name": "pme-memory-sync",
   "displayName": "Personal Memory Engine (PME)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Bidirectional long-term memory sync (PreInvocation recall + Stop incremental transcript upload) and 8 scoped MCP tools for Personal Memory Engine.",
   "suggestedPrompts": [
     "Search my Personal Memory Engine for my current projects and preferences",

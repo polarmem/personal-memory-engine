@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -184,8 +186,8 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def extract_new_turns(transcript_path: Path, last_step_index: int) -> tuple[list[dict[str, str]], int, str]:
-    turns: list[dict[str, str]] = []
+def extract_new_turns(transcript_path: Path, last_step_index: int) -> tuple[list[tuple[int, dict[str, str]]], int, str]:
+    turns: list[tuple[int, dict[str, str]]] = []
     max_step = last_step_index
     last_model = "antigravity"
     if not transcript_path.exists():
@@ -215,16 +217,16 @@ def extract_new_turns(transcript_path: Path, last_step_index: int) -> tuple[list
             if src == "USER_EXPLICIT" and typ == "USER_INPUT":
                 cleaned = clean_user_content(content)
                 if cleaned:
-                    turns.append({"role": "user", "content": cleaned})
+                    turns.append((step_idx, {"role": "user", "content": cleaned}))
             elif src == "MODEL" and typ == "PLANNER_RESPONSE":
                 if isinstance(rec.get("model"), str) and rec["model"].strip():
                     last_model = rec["model"].strip()
                 cleaned = clean_assistant_content(content)
                 if cleaned:
-                    turns.append({"role": "assistant", "content": cleaned})
+                    turns.append((step_idx, {"role": "assistant", "content": cleaned}))
 
-    # Keep only the most recent 10 turns per batch to stay well within edge limits
-    return turns[-10:], max_step, last_model
+    turns.sort(key=lambda item: item[0])
+    return (turns[-10:] if last_step_index < 0 else turns), max_step, last_model
 
 
 def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
@@ -236,48 +238,15 @@ def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     conv_id = str(payload.get("conversationId") or "").strip()
-    transcript_raw = str(payload.get("transcriptPath") or "").strip()
     if not conv_id:
         return {"decision": "allow"}
 
     data_dir = get_data_dir()
-    state_file = data_dir / "sync_state.json"
-    state = load_state(state_file)
-    conv_state = state["conversations"].get(conv_id, {"lastStepIndex": -1, "pmeSessionId": None})
-    last_step = int(conv_state.get("lastStepIndex", -1))
-
-    turns: list[dict[str, str]] = []
-    max_step = last_step
-    model_name = str(payload.get("modelName") or "antigravity")
-
-    if transcript_raw:
-        turns, max_step, detected_model = extract_new_turns(Path(transcript_raw), last_step)
-        if detected_model:
-            model_name = detected_model
-
-    if not turns:
-        fallback_user = clean_user_content(str(payload.get("lastUserInput") or ""))
-        if fallback_user and last_step < 0:
-            turns = [{"role": "user", "content": fallback_user}]
-
-    if not turns:
-        return {"decision": "allow"}
-
-    # Advance cursor immediately so rapid turns do not double-upload
-    conv_state["lastStepIndex"] = max_step
-    conv_state["updatedAt"] = int(time.time())
-    state["conversations"][conv_id] = conv_state
-    save_state(state_file, state)
-
-    first_user = next((t["content"] for t in turns if t["role"] == "user"), "Antigravity Session")
-    title = f"[Antigravity] {first_user[:48].replace(chr(10), ' ')}"
     job = {
         "conversationId": conv_id,
-        "stateFile": str(state_file),
-        "pmeSessionId": conv_state.get("pmeSessionId"),
-        "title": title,
-        "modelId": model_name[:120],
-        "turns": turns,
+        "transcriptPath": str(payload.get("transcriptPath") or "").strip(),
+        "lastUserInput": clean_user_content(str(payload.get("lastUserInput") or "")),
+        "modelId": str(payload.get("modelName") or "antigravity")[:120],
     }
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".json", prefix="pme_sync_", dir=str(data_dir), delete=False, encoding="utf-8"
@@ -314,34 +283,52 @@ def handle_upload_bg(job_path_str: str) -> None:
         if not cfg or not job_path.exists():
             return
         job = json.loads(job_path.read_text(encoding="utf-8"))
-        body: dict[str, Any] = {
-            "title": job["title"],
-            "source": "api",
-            "provider": "gemini",
-            "modelId": job.get("modelId") or "antigravity",
-            "turns": job["turns"],
-            "extractMemories": True,
-        }
-        if job.get("pmeSessionId"):
-            body["sessionId"] = job["pmeSessionId"]
-
-        res = http_post_json(f"{cfg['baseUrl']}/api/v1/data/import-episodes", cfg["token"], body, timeout=45.0)
-        log_file = get_data_dir() / "sync.log"
-        if res and res.get("sessionId"):
-            state_file = Path(job["stateFile"])
+        data_dir = get_data_dir()
+        state_file = data_dir / "sync_state.json"
+        log_file = data_dir / "sync.log"
+        conversation_id = job["conversationId"]
+        with closing(sqlite3.connect(data_dir / "sync.lock.sqlite3", timeout=60)) as lock:
+            # Serialize state-file access across workers and re-read the last acknowledged position.
+            lock.execute("BEGIN IMMEDIATE")
             state = load_state(state_file)
-            conv_state = state["conversations"].get(job["conversationId"], {})
-            conv_state["pmeSessionId"] = res["sessionId"]
-            state["conversations"][job["conversationId"]] = conv_state
-            save_state(state_file, state)
-            with log_file.open("a", encoding="utf-8") as lf:
-                lf.write(
-                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} OK conv={job['conversationId']} "
-                    f"pmeSession={res['sessionId']} turns={len(job['turns'])} extracted={res.get('extractedCount', 0)}\n"
-                )
-        else:
-            with log_file.open("a", encoding="utf-8") as lf:
-                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} ERR conv={job.get('conversationId')} upload_failed\n")
+            conv = state["conversations"].setdefault(conversation_id, {})
+            last_step = int(conv.get("lastStepIndex", -1))
+            rows = []
+            max_step = last_step
+            model = job["modelId"]
+            if job["transcriptPath"]:
+                rows, max_step, detected_model = extract_new_turns(Path(job["transcriptPath"]), last_step)
+                model = detected_model or model
+            if not rows and not job["transcriptPath"] and last_step < 0 and not conv.get("fallbackSynced") and job["lastUserInput"]:
+                rows = [(last_step, {"role": "user", "content": job["lastUserInput"]})]
+
+            for start in range(0, len(rows), 10):
+                batch = rows[start:start + 10]
+                turns = [turn for _, turn in batch]
+                first_user = next((turn["content"] for turn in turns if turn["role"] == "user"), "Antigravity Session")
+                body: dict[str, Any] = {
+                    "title": "[Antigravity] " + first_user[:48].replace(chr(10), " "),
+                    "source": "api",
+                    "provider": "gemini",
+                    "modelId": model[:120],
+                    "turns": turns,
+                    "extractMemories": True,
+                }
+                if conv.get("pmeSessionId"):
+                    body["sessionId"] = conv["pmeSessionId"]
+
+                result = http_post_json(f"{cfg['baseUrl']}/api/v1/data/import-episodes", cfg["token"], body, timeout=45.0)
+                with log_file.open("a", encoding="utf-8") as log:
+                    if not result or not result.get("sessionId") or len(result.get("episodeIds") or []) != len(turns):
+                        log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} ERR conv={conversation_id} upload_unconfirmed\n")
+                        break
+                    log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} OK conv={conversation_id} turns={len(turns)}\n")
+                conv["pmeSessionId"] = result["sessionId"]
+                conv["lastStepIndex"] = max_step if start + 10 >= len(rows) else batch[-1][0]
+                if not job["transcriptPath"]:
+                    conv["fallbackSynced"] = True
+                conv["updatedAt"] = int(time.time())
+                save_state(state_file, state)
     finally:
         try:
             if job_path.exists():

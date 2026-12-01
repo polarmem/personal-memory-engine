@@ -61,7 +61,7 @@ export async function retrieveMemories(
   fencedPromptPreview: string;
 }> {
   const localStart = Date.now();
-  const topK = Math.max(1, Math.min(50, input.topK ?? 8));
+  const topK = Math.max(1, Math.min(50, input.topK ?? (input.sessionId && /总结|梳理|时间线|时间轴|timeline|summari[sz]e/i.test(input.query) ? 16 : 8)));
   const maxMemoryTokens = Math.max(200, Math.min(4000, input.maxMemoryTokens ?? 1200));
   const minRelevance = input.minRelevanceThreshold ?? 0.25;
 
@@ -375,6 +375,7 @@ export async function extractAndStoreFromEpisode(
   auth: AuthContext,
   userEpisode: Episode,
 ): Promise<{
+  mode: 'rules' | 'model' | 'fallback' | 'skipped';
   created: MemoryRecord[];
   updated: MemoryRecord[];
   blockedPoisoning: Array<{ rawContent: string; reasons: string[] }>;
@@ -384,7 +385,10 @@ export async function extractAndStoreFromEpisode(
   const blockedPoisoning: Array<{ rawContent: string; reasons: string[] }> = [];
 
   // 1. Deterministic rule-assisted extraction + poisoning check
-  if (userEpisode.role !== 'user') return { created, updated, blockedPoisoning };
+  if (userEpisode.role !== 'user' && userEpisode.role !== 'system_import') {
+    return { mode: 'skipped', created, updated, blockedPoisoning };
+  }
+  let mode: 'rules' | 'model' | 'fallback' = 'rules';
   const ruleOut = extractRuleBasedCandidates(userEpisode.content);
   const candidates = [...ruleOut.accepted];
   let relations = ruleRelations(userEpisode.content);
@@ -408,6 +412,7 @@ export async function extractAndStoreFromEpisode(
   // 2. Optional LLM-augmented structured extraction when user configured a commercial/Ollama/Workers AI extraction model
   const cfg = await getUserModelConfig(db, auth.userId);
   if (blockedPoisoning.length === 0 && cfg.extraction.provider !== 'mock') {
+    mode = 'fallback';
     const cred = await getDecryptedProviderKey(db, env, auth.userId, cfg.extraction.provider);
     if (cred || cfg.extraction.provider === 'ollama' || cfg.extraction.provider === 'workers_ai') {
       try {
@@ -427,6 +432,7 @@ export async function extractAndStoreFromEpisode(
           env,
         });
         const joint = parseJoint(llmRes.content,userEpisode.content);
+        mode = 'model';
         relations = [...joint.relations,...relations.filter(rule=>!joint.relations.some(model=>model.quote===rule.quote))];
         {
           for (const rawItem of joint.memories) {
@@ -477,7 +483,7 @@ export async function extractAndStoreFromEpisode(
     }
   }
   if (candidates.length === 0) {
-    return { created, updated, blockedPoisoning };
+    return { mode, created, updated, blockedPoisoning };
   }
 
   // 3. Load active memories, suppression tombstones, and restore_generation once
@@ -617,7 +623,7 @@ export async function extractAndStoreFromEpisode(
     }
 
     // Link extracted graph entities
-    if (targetRecord && cand.entities.length > 0) {
+    if (targetRecord && userEpisode.role === 'user' && cand.entities.length > 0) {
       for (const ent of cand.entities) {
         const entity = await upsertGraphEntity(db, auth.userId, {
           entityType: ent.entityType,
@@ -653,7 +659,7 @@ export async function extractAndStoreFromEpisode(
     }
   }
 
-  return { created, updated, blockedPoisoning };
+  return { mode, created, updated, blockedPoisoning };
 }
 
 // --- Structured Personal Profile ---

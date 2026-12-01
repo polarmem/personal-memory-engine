@@ -1,6 +1,6 @@
 {
   "name": "@pme/web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "@pme/shared": "0.1.0",
+    "@pme/shared": "0.1.1",
     "lucide-vue-next": "0.468.0",
     "vue": "3.5.13"
   },

@@ -66,6 +66,7 @@ export interface ChatTurnResult {
     fencedPromptPreview: string;
   };
   extraction: {
+    mode?: 'rules' | 'model' | 'fallback' | 'skipped';
     created: MemoryRecord[];
     updated: MemoryRecord[];
     blockedPoisoning: Array<{ rawContent: string; reasons: string[] }>;
@@ -321,6 +322,7 @@ class PmeApiClient {
   }
 
   getGraph(params?: {
+    query?: string;
     entityType?: string;
     state?: GraphOverviewState;
     edgeId?: string;
@@ -333,6 +335,7 @@ class PmeApiClient {
       if (params.eventLimit !== undefined) qs.set('eventLimit', String(params.eventLimit));
       if (params.cursor) qs.set('cursor', params.cursor);
     } else {
+      if (params?.query) qs.set('q', params.query);
       if (params?.entityType) qs.set('entityType', params.entityType);
       if (params?.state) qs.set('state', params.state);
     }
@@ -348,6 +351,16 @@ class PmeApiClient {
         body: JSON.stringify(payload),
       },
     );
+  }
+
+  updateGraphEntity(id: string, payload: Pick<GraphEntity, 'canonicalName' | 'aliases' | 'summary' | 'entityType'>) {
+    return this.request<{ ok: boolean }>(`/api/v1/graph/entities/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify(payload),
+    });
+  }
+
+  deleteGraphEntity(id: string) {
+    return this.request<{ ok: boolean }>(`/api/v1/graph/entities/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   createGraphEntity(payload: {

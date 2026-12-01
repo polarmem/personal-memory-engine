@@ -379,6 +379,13 @@ onMounted(loadConversations);
             <div class="section-head">
               <Sparkles :size="13" /> {{ tx(`本轮提取 (${latestTurn.extraction.created.length} 新增 · ${latestTurn.extraction.updated.length} 更新)`, `Extracted (${latestTurn.extraction.created.length} new · ${latestTurn.extraction.updated.length} updated)`) }}
             </div>
+            <div v-if="latestTurn.extraction.mode" class="muted-line">
+              {{ latestTurn.extraction.mode === 'model'
+                ? tx('模型辅助提取', 'Model-assisted extraction')
+                : latestTurn.extraction.mode === 'fallback'
+                  ? tx('模型不可用，已回退到规则', 'Model unavailable, used rules')
+                  : tx('规则提取。可在模型设置中启用提取模型。', 'Rules only. Enable an extraction model in settings.') }}
+            </div>
             <div
               v-if="latestTurn.extraction.created.length === 0 && latestTurn.extraction.updated.length === 0"
               class="muted-line"

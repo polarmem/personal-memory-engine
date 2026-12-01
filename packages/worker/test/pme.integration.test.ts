@@ -999,6 +999,44 @@ describe('Temporal graph contract on synthetic fixtures',()=>{
     expect(edges.map(edge=>edge.lifecycleState).sort()).toEqual(['active','ended']);
     expect((await user.find('小林现在还在星桥吗？')).memories.map(memory=>memory.content)).toEqual(['小林重新加入星桥']);
   });
+  it('extracts from explicitly imported text without treating the archive as a graph assertion', async () => {
+    const user = await fixture('historical-text');
+    const imported = await user.json<{ extractedCount: number }>('data/import-episodes', 'POST', {
+      content: '我最喜欢喝冰拿铁。小林加入星桥', extractMemories: true,
+    });
+    expect(imported.extractedCount).toBeGreaterThan(0);
+    expect((await user.graph()).edges).toEqual([]);
+  });
+
+  it('keeps entity identity and relations across edits, then deletes the node without deleting its memories', async () => {
+    const user = await fixture('graph-edit');
+    const other = await fixture('graph-edit-other');
+    const memory = (await user.say('小林加入星桥')).extraction.created[0]!;
+    const entity = (await user.graph()).entities.find((item) => item.canonicalName === '小林')!;
+    const id = entity.id;
+    const edit = { canonicalName: '林青', entityType: 'person', aliases: ['小林', '青禾'], summary: '合成人物' };
+    expect((await other.request('graph/entities/' + id, 'PATCH', edit)).status).toBe(404);
+    expect((await other.request('graph/entities/' + id, 'DELETE')).status).toBe(404);
+    await user.json('graph/entities/' + id, 'PATCH', edit);
+    const graph = await user.graph('?q=' + encodeURIComponent('青禾'));
+    expect(graph.entities.find((item) => item.id === id)).toMatchObject(edit);
+    expect(graph.edges.some((edge) => edge.srcEntityId === id)).toBe(true);
+    await user.json('graph/entities/' + id, 'DELETE');
+    expect((await user.graph('?q=' + encodeURIComponent('青禾'))).entities).toEqual([]);
+    expect((await user.graph()).edges.some((edge) => edge.srcEntityId === id)).toBe(false);
+    expect((await user.request('memories/' + memory.id)).status).toBe(200);
+  });
+
+  it('uses an explicit relation date without rewriting when evidence was recorded', async () => {
+    const user = await fixture('dated-relation');
+    await user.say('小林在2024年3月1日加入星桥');
+    await user.say('小林2024-09-12退出星桥');
+    const graph = await user.graph('?state=with_history');
+    const edge = graph.edges[0]!;
+    expect(edge.validFrom).toBe(Date.UTC(2024, 2, 1));
+    expect(edge.validUntil).toBe(Date.UTC(2024, 8, 12));
+    expect(edge.updatedAt).toBeGreaterThan(edge.validUntil!);
+  });
   it('deleting end evidence neither leaks its quote nor reactivates a closed interval',async()=>{
     const user=await fixture('temporal-delete');await user.say('小林加入星桥');await user.say('小林退出星桥');
     const closed=(await user.graph('?state=with_history')).edges[0]!;

@@ -75,8 +75,9 @@ export async function readEdge(db:D1Database,userId:string,id:string) {
 export async function readGraph(db:D1Database,auth:AuthContext,params:URLSearchParams):Promise<GraphResponse> {
   const userId=auth.userId, owner=auth.actorType==='user', edgeId=params.get('edgeId'), entityType=params.get('entityType'), state=params.get('state')??'active';
   const limit=Number(params.get('eventLimit')??20), cursor=params.get('cursor');
+  const query = params.get('q')?.trim() || null;
   const invalid=()=>new GraphError('invalid_request',400);
-  if ([...params.keys()].some(key=>!['state','entityType','edgeId','eventLimit','cursor'].includes(key)||params.getAll(key).length!==1) || !['active','with_history','pending_confirmation','all'].includes(state) || (entityType!==null&&!['person','event','project','time','knowledge','goal','organization','place'].includes(entityType)) || (edgeId!==null&&(!/^[\w-]{1,128}$/.test(edgeId)||params.has('state')||entityType!==null)) || (!edgeId&&(cursor!==null||params.has('eventLimit'))) || !Number.isInteger(limit)||limit<1||limit>50) throw invalid();
+  if ([...params.keys()].some(key=>!['state','entityType','edgeId','eventLimit','cursor','q'].includes(key)||params.getAll(key).length!==1) || !['active','with_history','pending_confirmation','all'].includes(state) || (entityType!==null&&!['person','event','project','time','knowledge','goal','organization','place'].includes(entityType)) || (query !== null && (query.length > 128 || edgeId !== null)) || (edgeId!==null&&(!/^[\w-]{1,128}$/.test(edgeId)||params.has('state')||entityType!==null)) || (!edgeId&&(cursor!==null||params.has('eventLimit'))) || !Number.isInteger(limit)||limit<1||limit>50) throw invalid();
   if (state==='pending_confirmation'&&!owner) throw new GraphError('forbidden',403);
   let timeline:GraphResponse['timeline']=null, truncated=false, edges:GraphEdge[]=[];
   let endpoints:string[]=[];
@@ -93,12 +94,27 @@ export async function readGraph(db:D1Database,auth:AuthContext,params:URLSearchP
     const rows=edge.reviewStatus==='rejected'?[]:(await db.prepare(`SELECT ${eventFields} ${eventJoin} WHERE ev.user_id=? AND ev.edge_id=? AND (ev.created_at,ev.id)>(?,?) AND ${eligibleMemory} ORDER BY ev.created_at,ev.id LIMIT ?`).bind(userId,edgeId,position,lastId,limit+1).all<GraphEdgeEvent>()).results;
     timeline={edgeId,events:rows.slice(0,limit),nextCursor:rows.length>limit?rows[limit-1]!.id:null};
   }
-  const raw=(await db.prepare(`SELECT ${entityFields} FROM graph_entities WHERE user_id=? AND (? IS NULL OR entity_type=?) AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY updated_at DESC,id LIMIT 121`).bind(userId,entityType,entityType,edgeId,JSON.stringify(endpoints)).all<Omit<GraphEntity,'aliases'> & {aliasesJson:string}>()).results;
+  const states=state==='all'?(owner?['active','ended','pending_confirmation','outdated','rejected']:['active','ended','outdated']):state==='with_history'?['active','ended']:[state];
+  const focused = query === null ? null : (await db.prepare(`SELECT DISTINCT e.id, e.updated_at
+    FROM graph_entity_names n JOIN graph_entities e ON e.user_id=n.user_id AND e.id=n.entity_id
+    WHERE e.user_id=? AND instr(n.normalized_name,lower(?))>0 AND (? IS NULL OR e.entity_type=?)
+    ORDER BY e.updated_at DESC,e.id LIMIT 121`).bind(userId,query,entityType,entityType).all<{id:string}>()).results.map(row=>row.id);
+  const focusIds = JSON.stringify(focused);
+  const raw=(await db.prepare(`SELECT ${entityFields} FROM graph_entities WHERE user_id=?
+    AND (? IS NULL OR entity_type=?) AND (? IS NULL OR id IN (SELECT value FROM json_each(?))
+      OR (? IS NOT NULL AND id IN (
+        SELECT CASE WHEN g.src_entity_id IN (SELECT value FROM json_each(?)) THEN g.dst_entity_id ELSE g.src_entity_id END
+        FROM graph_edges g WHERE g.user_id=? AND ${lifecycle} IN (SELECT value FROM json_each(?))
+        AND (g.src_entity_id IN (SELECT value FROM json_each(?)) OR g.dst_entity_id IN (SELECT value FROM json_each(?)))
+      )))
+    ORDER BY (id IN (SELECT value FROM json_each(?))) DESC,updated_at DESC,id LIMIT 121`)
+    .bind(userId,entityType,entityType,edgeId ?? query,JSON.stringify(focused ?? endpoints),
+      query,focusIds,userId,JSON.stringify(states),focusIds,focusIds,focusIds)
+    .all<Omit<GraphEntity,'aliases'> & {aliasesJson:string}>()).results;
   truncated=raw.length>120;
   const entities=raw.slice(0,120).map(({aliasesJson,...rest})=>({...rest,aliases:JSON.parse(aliasesJson) as string[]}));
   const ids=JSON.stringify(entities.map(row=>row.id));
   if(!edgeId){
-    const states=state==='all'?(owner?['active','ended','pending_confirmation','outdated','rejected']:['active','ended','outdated']):state==='with_history'?['active','ended']:[state];
     const rows=(await db.prepare(`SELECT ${edgeFields} FROM graph_edges g WHERE g.user_id=? AND lifecycleState IN (SELECT value FROM json_each(?)) AND g.src_entity_id IN (SELECT value FROM json_each(?)) AND g.dst_entity_id IN (SELECT value FROM json_each(?)) ORDER BY g.updated_at DESC,g.id LIMIT 251`).bind(userId,JSON.stringify(states),ids,ids).all<GraphEdge>()).results;
     truncated ||= rows.length>250;edges=rows.slice(0,250);
   }
@@ -142,10 +158,11 @@ function exclusivePeerRelations(relationType: string): string[] | null {
   return null;
 }
 
-export interface RelationWrite {srcId:string;dstId:string;relationType:string;action:'assert'|'end'|'pending';confidence:number;memoryId:string;episodeId:string;quote:string;start:number;time:number;expectedEdgeId?:string}
+export interface RelationWrite {srcId:string;dstId:string;relationType:string;action:'assert'|'end'|'pending';confidence:number;memoryId:string;episodeId:string;quote:string;start:number;time:number;observedAt?:number;expectedEdgeId?:string}
 export async function applyRelation(db:D1Database,userId:string,input:RelationWrite) {
   const evidence=await db.prepare(`SELECT me.id FROM memory_evidence me JOIN memories m ON m.id=me.memory_id AND m.user_id=me.user_id JOIN episodes ep ON ep.id=me.episode_id AND ep.user_id=me.user_id WHERE me.user_id=? AND me.memory_id=? AND me.episode_id=? AND me.quote=? AND me.char_start=? AND ep.role='user' AND ${eligibleMemory} ORDER BY me.memory_version DESC,me.id LIMIT 1`).bind(userId,input.memoryId,input.episodeId,input.quote,input.start).first<{id:string}>();
   if (!evidence) return;
+  const observedAt = input.observedAt ?? input.time;
   const kind=input.action==='end'?'end':'assert',pending=input.action==='pending';
   const eventId='ge_'+await sha256Hex(JSON.stringify([userId,input.srcId,input.dstId,input.relationType,input.episodeId,input.start,input.quote.length,kind]));
   const id=generateId('edge'),key=[userId,input.srcId,input.dstId,input.relationType];
@@ -153,22 +170,22 @@ export async function applyRelation(db:D1Database,userId:string,input:RelationWr
   const current=`SELECT id FROM graph_edges WHERE user_id=? AND src_entity_id=? AND dst_entity_id=? AND relation_type=? AND status='active' AND review_status IN ('unreviewed','confirmed')`;
   const support=`EXISTS(SELECT 1 FROM memory_evidence me JOIN memories m ON m.user_id=me.user_id AND m.id=me.memory_id WHERE me.id=? AND me.user_id=? AND ${eligibleMemory})`;
   const statements:D1PreparedStatement[]=[];
-  if(kind==='assert') statements.push(db.prepare(`INSERT OR IGNORE INTO graph_edges(id,user_id,src_entity_id,dst_entity_id,relation_type,weight,confidence,evidence_memory_id,status,review_status,created_at,updated_at,valid_from,version) SELECT ?,?,?,?,?,0.85,?,?,'active',?,?,?,?,1 WHERE ${unseen} AND ${support}`).bind(id,...key,input.confidence,input.memoryId,pending?'pending_confirmation':'unreviewed',input.time,input.time,input.time,eventId,evidence.id,userId));
+  if(kind==='assert') statements.push(db.prepare(`INSERT OR IGNORE INTO graph_edges(id,user_id,src_entity_id,dst_entity_id,relation_type,weight,confidence,evidence_memory_id,status,review_status,created_at,updated_at,valid_from,version) SELECT ?,?,?,?,?,0.85,?,?,'active',?,?,?,?,1 WHERE ${unseen} AND ${support}`).bind(id,...key,input.confidence,input.memoryId,pending?'pending_confirmation':'unreviewed',observedAt,observedAt,input.time,eventId,evidence.id,userId));
   const target = pending ? 'SELECT id FROM graph_edges WHERE id=?' : kind === 'end' ? `${current} AND id=?` : current;
   const targetArgs = pending ? [id] : kind === 'end' ? [...key, input.expectedEdgeId ?? null] : key;
   const timeGuard=kind==='end'?' AND (valid_from IS NULL OR valid_from<=?)':'';
 if (kind === 'assert' && !pending) {
     statements.push(db.prepare(`UPDATE graph_edges SET version=version+1,updated_at=max(updated_at,?)
       WHERE id IN (${current}) AND id<>? AND ${unseen} AND ${support}`)
-      .bind(input.time, ...key, id, eventId, evidence.id, userId));
+      .bind(observedAt, ...key, id, eventId, evidence.id, userId));
   }
   statements.push(db.prepare(`INSERT INTO graph_edge_events(id,user_id,edge_id,event_type,evidence_id,created_at)
     SELECT ?,user_id,id,?,?,? FROM graph_edges WHERE id IN (${target}) AND ${unseen} AND ${support}${timeGuard}`)
-    .bind(eventId, kind, evidence.id, input.time, ...targetArgs, eventId, evidence.id, userId, ...(kind === 'end' ? [input.time] : [])));
+    .bind(eventId, kind, evidence.id, observedAt, ...targetArgs, eventId, evidence.id, userId, ...(kind === 'end' ? [input.time] : [])));
   if (kind === 'end') {
     statements.push(db.prepare(`UPDATE graph_edges SET status='outdated',valid_until=?,version=version+1,updated_at=max(updated_at,?)
       WHERE status='active' AND user_id=? AND id=(SELECT edge_id FROM graph_edge_events WHERE user_id=? AND id=?)`)
-      .bind(input.time, input.time, userId, userId, eventId));
+      .bind(input.time, observedAt, userId, userId, eventId));
   }
   const exclusivePeers = kind === 'assert' && !pending ? exclusivePeerRelations(input.relationType) : null;
   if (exclusivePeers) {
@@ -183,10 +200,10 @@ if (kind === 'assert' && !pending) {
       statements.push(
         db.prepare(`INSERT OR IGNORE INTO graph_edge_events(id,user_id,edge_id,event_type,evidence_id,created_at)
           SELECT ?,user_id,id,'end',?,? FROM graph_edges WHERE user_id=? AND id=? AND status='active' AND ${support}`)
-          .bind(endEvtId, evidence.id, input.time, userId, prior.id, evidence.id, userId),
+          .bind(endEvtId, evidence.id, observedAt, userId, prior.id, evidence.id, userId),
         db.prepare(`UPDATE graph_edges SET status='outdated',valid_until=?,version=version+1,updated_at=max(updated_at,?)
           WHERE status='active' AND user_id=? AND id=(SELECT edge_id FROM graph_edge_events WHERE user_id=? AND id=?)`)
-          .bind(input.time, input.time, userId, userId, endEvtId),
+          .bind(input.time, observedAt, userId, userId, endEvtId),
       );
     }
   }

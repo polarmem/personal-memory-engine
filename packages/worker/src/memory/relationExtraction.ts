@@ -46,12 +46,29 @@ export function parseJoint(text:string,utterance:string) {
   return {memories:Array.isArray(raw)?raw.slice(0,5).map(object):[],relations};
 }
 
+const calendarDate = /(?:在|于)?(?:\b(\d{4})-(\d{1,2})-(\d{1,2})\b|(\d{4})年(\d{1,2})月(\d{1,2})日)/u;
+const coarseTime = /去年|前年|今年|上个月|上周|\d{4}年|\blast (?:year|month|week)\b/i;
+
+function effectiveRelationTime(quote: string, observedAt: number): number | null {
+  const absolute = calendarDate.exec(quote);
+  if (absolute) {
+    const [, y, m, d, zhY, zhM, zhD] = absolute;
+    const [year, month, day] = [y ?? zhY, m ?? zhM, d ?? zhD].map(Number);
+    const time = Date.UTC(year!, month! - 1, day!);
+    const date = new Date(time);
+    return year! >= 1900 && date.getUTCMonth() === month! - 1 && date.getUTCDate() === day && time <= observedAt ? time : null;
+  }
+  if (coarseTime.test(quote)) return null;
+  return observedAt;
+}
+
 export function ruleRelations(utterance:string):Relation[] {
   const relations:Relation[]=[];
   for(const sentence of utterance.match(/[^。！？.!?；;\n]+[？?]?/gu)??[]) {
     const quote=sentence.trim();
     if(!quote||nonAssertion.test(quote)||/不|没|可能|据说|听说|计划|打算|想要|也许|大概|似乎/.test(quote)) continue;
-    const matched=/^([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_-]{0,18}?)(重新加入|再次加入|加入|退出|离开)了?([\p{Script=Han}A-Za-z0-9_-]{1,32})$/u.exec(quote);
+    const normalizedQuote=quote.replace(calendarDate,'').replace(coarseTime,'').replace(/\s+/g,'');
+    const matched=/^([\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9_-]{0,18}?)(重新加入|再次加入|加入|退出|离开)了?([\p{Script=Han}A-Za-z0-9_-]{1,32})$/u.exec(normalizedQuote);
     if(matched) relations.push({src:{name:matched[1]!,entityType:'person',aliases:[]},dst:{name:matched[3]!,entityType:'project',aliases:[]},action:/退出|离开/.test(matched[2]!)?'end':'assert',relationType:'member_of',quote,confidence:0.9});
     else if(/^(他|她|他们|她们)(退出|离开)了?$/.test(quote)) relations.push({src:null,dst:null,action:'end',relationType:'member_of',quote,confidence:0.4});
   }
@@ -101,8 +118,9 @@ export async function writeRelations(db:D1Database,env:WorkerEnv,auth:AuthContex
     const start=episode.content.indexOf(rel.quote);
     if(start<0||nonAssertion.test(rel.quote)||detectMemoryPoisoning(rel.quote).blocked) continue;
     const [src,dst]=await Promise.all([resolveEndpoint(db,auth.userId,rel.src,rel.quote),resolveEndpoint(db,auth.userId,rel.dst,rel.quote)]);
-    const current=rel.action==='end'&&src?.id&&dst?.id ? await db.prepare(`SELECT id FROM graph_edges WHERE user_id=? AND src_entity_id=? AND dst_entity_id=? AND relation_type=? AND status='active' AND review_status IN ('unreviewed','confirmed') AND (valid_from IS NULL OR valid_from<=?)`).bind(auth.userId,src.id,dst.id,rel.relationType,episode.createdAt).first<{id:string}>():null;
-    const unresolved=!src||!dst||src.name===dst.name||(rel.action==='end'&&(!current||rel.confidence<0.65));
+    const effectiveAt = effectiveRelationTime(rel.quote, episode.createdAt);
+    const current=rel.action==='end'&&src?.id&&dst?.id ? await db.prepare(`SELECT id FROM graph_edges WHERE user_id=? AND src_entity_id=? AND dst_entity_id=? AND relation_type=? AND status='active' AND review_status IN ('unreviewed','confirmed') AND (valid_from IS NULL OR valid_from<=?)`).bind(auth.userId,src.id,dst.id,rel.relationType,effectiveAt).first<{id:string}>():null;
+    const unresolved=effectiveAt===null||!src||!dst||src.name===dst.name||(rel.action==='end'&&(!current||rel.confidence<0.65));
     // Drop tiny unresolved chatter fragments (e.g. isolated 2-4 char words like "GTA" / "圣歌") unless it's an explicit end mention
     if(unresolved && rel.action!=='end' && rel.quote.length<6) continue;
     const normalizedContent=normalizeUserStatementContent(rel.quote);
@@ -115,9 +133,9 @@ export async function writeRelations(db:D1Database,env:WorkerEnv,auth:AuthContex
       : await db.prepare('SELECT * FROM memories WHERE user_id=? AND canonical_key=? ORDER BY created_at LIMIT 1').bind(auth.userId,key).first<MemoryRow>();
     const memory = existing?rowToMemoryRecord(existing):await createMemory(db,env,auth,{content:normalizedContent,category,canonicalKey:key,singleValued:true,confidence:rel.confidence,reviewStatus:unresolved?'pending_confirmation':'unreviewed',evidence:[{episodeId:episode.id,quote:rel.quote,charStart:start,charEnd:start+rel.quote.length}],preloaded:{modelConfig}});
     if(!existing) created.push(memory);
-    if(unresolved||!src||!dst||memory.status!=='active'||memory.reviewStatus==='pending_confirmation'||memory.reviewStatus==='rejected') continue;
+    if(unresolved||!src||!dst||effectiveAt===null||memory.status!=='active'||memory.reviewStatus==='pending_confirmation'||memory.reviewStatus==='rejected') continue;
     const materialize=async(endpoint:NonNullable<typeof src>)=>endpoint.id&&!endpoint.aliases.length?endpoint.id:(await upsertGraphEntity(db,auth.userId,{entityType:endpoint.entityType,canonicalName:endpoint.name,aliases:endpoint.aliases})).id;
-    await applyRelation(db,auth.userId,{srcId:await materialize(src),dstId:await materialize(dst),action:rel.action==='assert'&&rel.confidence<0.65?'pending':rel.action,confidence:rel.confidence,relationType:rel.relationType,memoryId:memory.id,episodeId:episode.id,quote:rel.quote,start,time:episode.createdAt,expectedEdgeId:current?.id});
+    await applyRelation(db,auth.userId,{srcId:await materialize(src),dstId:await materialize(dst),action:rel.action==='assert'&&rel.confidence<0.65?'pending':rel.action,confidence:rel.confidence,relationType:rel.relationType,memoryId:memory.id,episodeId:episode.id,quote:rel.quote,start,time:effectiveAt,observedAt:episode.createdAt,expectedEdgeId:current?.id});
   }
   return created;
 }

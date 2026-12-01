@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import type { MemoryCategory } from '@pme/shared';
-import { api, type UserProfileResponse } from '../api/client';
+import type { MemoryCategory, MemoryRecord } from '@pme/shared';
+import { api, ApiError, type UserProfileResponse } from '../api/client';
 
 const CATEGORY_LABELS: Record<MemoryCategory, string> = {
   preference: '偏好与习惯 · Preferences',
@@ -17,6 +17,34 @@ const CATEGORY_LABELS: Record<MemoryCategory, string> = {
 const includeInferred = ref(false);
 const profile = ref<UserProfileResponse | null>(null);
 const loading = ref(false);
+const editing = ref<string | null>(null);
+const draft = ref('');
+const draftCategory = ref<MemoryCategory>('preference');
+const saving = ref(false);
+const error = ref('');
+
+function editItem(item: MemoryRecord) {
+  editing.value = item.id;
+  draft.value = item.content;
+  draftCategory.value = item.category;
+}
+
+async function changeItem(item: MemoryRecord, remove = false) {
+  if (saving.value) return;
+  if (remove && !window.confirm('删除这条画像及对应的长期记忆？原始对话仍保留。')) return;
+  saving.value = true;
+  error.value = '';
+  try {
+    if (remove) await api.deleteMemory(item.id, item.version);
+    else await api.updateMemory(item.id, { expectedVersion: item.version, content: draft.value.trim(), category: draftCategory.value });
+    editing.value = null;
+    await loadProfile();
+  } catch (cause) {
+    error.value = cause instanceof ApiError ? cause.message : '保存画像失败';
+  } finally {
+    saving.value = false;
+  }
+}
 
 async function loadProfile() {
   loading.value = true;
@@ -61,6 +89,7 @@ onMounted(loadProfile);
       </div>
     </div>
 
+    <div v-if="error" role="alert" class="alert-banner alert-warn">{{ error }}</div>
     <div v-if="loading" class="mono" style="color: var(--ink-muted)">Loading profile…</div>
 
     <div v-else-if="profile" class="profile-grid">
@@ -75,7 +104,23 @@ onMounted(loadProfile);
           </div>
           <ul v-else class="dossier-list">
             <li v-for="item in sec.items" :key="item.id" class="dossier-item">
-              <div style="flex: 1">{{ item.content }}</div>
+              <form v-if="editing === item.id" class="dossier-edit" @submit.prevent="changeItem(item)">
+                <textarea v-model="draft" class="input" aria-label="画像内容" required />
+                <select v-model="draftCategory" class="select" aria-label="画像分类">
+                  <option v-for="(label, category) in CATEGORY_LABELS" :key="category" :value="category">{{ label }}</option>
+                </select>
+                <div class="item-actions">
+                  <button class="btn btn-primary btn-sm" :disabled="saving || !draft.trim()">保存</button>
+                  <button type="button" class="btn btn-sm" :disabled="saving" @click="editing = null">取消</button>
+                </div>
+              </form>
+              <div v-else class="dossier-content">
+                <div>{{ item.content }}</div>
+                <div class="item-actions">
+                  <button class="btn btn-sm" :disabled="saving" @click="editItem(item)">编辑</button>
+                  <button class="btn btn-danger btn-sm" :disabled="saving" @click="changeItem(item, true)">删除</button>
+                </div>
+              </div>
               <div style="display: flex; gap: 4px; flex-shrink: 0">
                 <span
                   class="chip"
@@ -121,6 +166,12 @@ onMounted(loadProfile);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 13px;
 }
+
+.dossier-content,
+.dossier-edit { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dossier-edit { display: grid; gap: 6px; }
+.item-actions { display: flex; gap: 6px; margin-top: 6px; }
+.dossier-item { flex-wrap: wrap; }
 
 .dossier-item:last-child {
   border-bottom: 0;
