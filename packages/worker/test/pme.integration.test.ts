@@ -979,6 +979,40 @@ describe('Temporal graph contract on synthetic fixtures',()=>{
       find:(query:string)=>json<{memories:MemoryRecord[];trace:RetrievalTrace;fencedPromptPreview:string}>('memories/retrieve','POST',{query}),
       graph:(suffix='')=>json<GraphResponse>('graph'+suffix)};
   }
+  it('rejects unsupported embeddings, grounds degraded recall, and backfills current vectors idempotently', async()=>{
+    const user=await fixture('embedding-p0');
+    const unsupported={provider:'deepseek',model:'deepseek-flash',params:{}};
+    const invalid=await user.request('models/config','PUT',{embedding:unsupported});
+    expect(invalid.status).toBe(422);
+    expect(await invalid.json()).toEqual({error:'unsupported_embedding_route'});
+    const bge={provider:'workers_ai',model:'@cf/baai/bge-m3',params:{dimensions:1024}};
+    const unavailable=await user.request('models/config','PUT',{embedding:bge});
+    expect(unavailable.status).toBe(422);
+    expect(await unavailable.json()).toEqual({error:'embedding_probe_failed'});
+    const after=await user.json<{config:{embedding:{provider:string}}}>('models/config');
+    expect(after.config.embedding.provider).toBe('mock');
+    // Reproduce the legacy on-disk misconfiguration, which predates the new route check.
+    await db.prepare('UPDATE model_configs SET embedding_json=? WHERE user_id=?').bind(JSON.stringify(unsupported),user.userId).run();
+    const pathFact=await user.json<{memory:MemoryRecord}>('memories','POST',{content:'用户的 personal-memory-engine 本地仓库位于工作目录。',category:'explicit_fact'});
+    await user.json('memories','POST',{content:'用户今天希望按钮音效更轻快。',category:'preference'});
+    const absent=await user.find('火星地铁九号线今天末班车几点？');
+    expect(absent.trace.degradationReason).toBe('embedding_unavailable');
+    expect(absent.trace.tokensUsed).toBe(0);
+    expect(absent.memories).toEqual([]);
+    expect((await user.find('personal-memory-engine 本地仓库路径')).memories[0]?.id).toBe(pathFact.memory.id);
+    const embedding={provider:'mock',model:'hash-v1',params:{dimensions:128}};
+    await user.json('models/config','PUT',{embedding});
+    const first=await user.json<{indexed:number;failed:number;nextCursor:string}>('models/embeddings/backfill','POST',{limit:1});
+    expect(first).toMatchObject({indexed:1,failed:0}); expect(first.nextCursor).toBeTruthy();
+    const second=await user.json('models/embeddings/backfill','POST',{limit:1,cursor:first.nextCursor});
+    expect(second).toMatchObject({indexed:1,failed:0,nextCursor:null});
+    expect(await user.json('models/embeddings/backfill','POST',{})).toMatchObject({indexed:0,failed:0,nextCursor:null});
+    const recovered=await user.find('用户的 personal-memory-engine 本地仓库位于工作目录。');
+    expect(recovered.trace.vectorBackend).toBe('d1');
+    expect(recovered.trace.candidates.find(item=>item.memoryId===pathFact.memory.id)?.sourceChannels).toContain('vector');
+    const stillSafe=await user.find('火星地铁九号线今天末班车几点？');
+    expect(stillSafe.memories).toEqual([]);
+  });
   it('opens, ends, pages historical evidence, then opens a distinct interval',async()=>{
     const user=await fixture('temporal-life');
     await user.say('小林加入星桥');await user.say('小林退出星桥');

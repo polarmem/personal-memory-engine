@@ -56,6 +56,8 @@ export interface ScoringCandidateInput {
   rawVectorScore: number | null;
   /** Raw SQLite FTS5 bm25() value (lower / more negative = better match), or null if no FTS hit */
   rawBm25Score: number | null;
+  /** Independently verified lexical anchor, not a BM25 score. */
+  groundedLexicalMatch?: boolean;
   /** Session context topical overlap in [0, 1] */
   contextScore: number;
   /** Graph proximity score in [0, 1] (e.g., 1.0 = 1-hop, 0.55 = 2-hop, 0 = no link) */
@@ -196,7 +198,7 @@ export function computeHybridScore(
   const graph = clamp01(candidate.graphScore);
 
   // Strict topical relevance gate: prevent unmentioned high-importance memories from flooding prompt
-  const topicalSignal = Math.max(vector, bm25, graph);
+  const topicalSignal = Math.max(vector, bm25, graph, candidate.groundedLexicalMatch ? 0.25 : 0);
   if (topicalSignal < minRelevance) {
     return {
       memoryId: candidate.memoryId,

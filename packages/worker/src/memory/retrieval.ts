@@ -11,6 +11,7 @@ import {
   extractRuleBasedCandidates,
   lexicalJaccardSimilarity,
   packMemoriesWithinBudget,
+  tokenizeForSearch,
   validateExtractedCandidate,
 } from '@pme/shared';
 import type {
@@ -39,6 +40,21 @@ import { applyRelation, matchNames, relationEvidence, type EvidenceHit } from '.
 import type { NoMatchReason, QueryIntent, SourceChannel, RetrievalExcludedReason } from '@pme/shared';
 import { parseJoint, relevantReferences, ruleRelations, writeRelations } from './relationExtraction.js';
 import { queryVectors } from './vectorIndex.js';
+
+// A broad BM25 hit is not sufficient to inject a personal memory.
+const GENERIC_RECALL_TERMS = new Set(['今天','昨天','明天','最近','时候','问题','项目','软件','系统','目前','修改','需要','内容','信息','记录','today','yesterday','tomorrow','project','software','system','information','latest','recent','change','update','status','working']);
+function evidenceTerms(s: string) {
+  return tokenizeForSearch(s, { includeCjkUnigrams: false, dropStopwords: true }).filter(t =>
+    !GENERIC_RECALL_TERMS.has(t) && !/^\d+$/.test(t) && t.length >= 2);
+}
+function groundedLexicalMatch(query: string, anchors: readonly string[], content: string) {
+  const document = new Set(evidenceTerms(content));
+  const overlap = anchors.filter(term => document.has(term));
+  if (overlap.some(term => /^[a-z][a-z0-9_+#.-]{2,}$/i.test(term))) return true;
+  if (overlap.length >= 2) return true;
+  return overlap.length === 1 && (query.trim().normalize('NFKC').toLowerCase() === overlap[0]
+    || /我|平时|偏好|喜欢|习惯|\b(?:my|me|mine|prefer|favorite)\b/i.test(query));
+}
 
 export interface RetrieveInput {
   query: string;
@@ -184,8 +200,10 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
     scoreOut: ReturnType<typeof computeHybridScore>;
   }> = [];
 
+  const lexicalAnchors = evidenceTerms(input.query);
   for (const row of rows) {
     const record = rowToMemoryRecord(row);
+    const lexicalMatch = bm25Map.has(record.id) && groundedLexicalMatch(input.query, lexicalAnchors, record.content);
     const contextScore = sessionContextText
       ? Math.min(1, lexicalJaccardSimilarity(record.content, sessionContextText) * 2.5)
       : 0;
@@ -203,6 +221,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
         updatedAtMs: record.updatedAt,
         rawVectorScore: vectorScoreMap.has(record.id) ? (vectorScoreMap.get(record.id) ?? 0) : null,
         rawBm25Score: bm25Map.has(record.id) ? (bm25Map.get(record.id) ?? null) : null,
+        groundedLexicalMatch: lexicalMatch,
         contextScore,
         graphScore: preferred.includes(record.id) ? 1 : graphScoreMap.get(record.id) ?? 0,
       },
@@ -219,6 +238,11 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
     else if(related.length&&!related.some(usable)) excluded.set(record.id,related.some(hit=>hit.reviewStatus==='pending_confirmation'||hit.reviewStatus==='rejected')?'quarantined':'superseded_by_end_event');
     else if ((record.canonicalKey?.startsWith('rel_evt:') && !directIds.has(record.id)) || (asksRelation && (!seeds.length || ((matchBoth || hits.length > 0) && !preferred.includes(record.id))))) excluded.set(record.id,'below_threshold');
     else if(queryIntent==='general'&&!seeds.length&&!/[我俺]|\b(?:my|me|mine)\b/i.test(input.query) && !bm25Map.has(record.id) && scoreOut.breakdown.vector<0.55) excluded.set(record.id,'below_threshold');
+    // Direct graph evidence and strong semantic matches need no keyword overlap.
+    if (!excluded.has(record.id) && !preferred.includes(record.id) && (vectorScoreMap.get(record.id) ?? 0) < 0.55
+      && !lexicalMatch) {
+      excluded.set(record.id, 'below_threshold');
+    }
     if(excluded.has(record.id)) scoreOut.eligible=false;
     scoredRows.push({ record, scoreOut });
   }

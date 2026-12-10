@@ -30,6 +30,7 @@ import { writeAuditLog } from '../auth/middleware.js';
 import {
   callEmbeddingModel,
   DEFAULT_MODEL_ROUTING,
+  embeddingSpaceForRoute,
   getDecryptedProviderKey,
 } from '../gateway/providers.js';
 import {
@@ -138,6 +139,33 @@ export async function embedTextForUser(
     endpointUrl: cred?.endpointUrl,
     env,
   });
+}
+
+// Re-embed only currently visible records; never edit or delete a memory.
+export async function backfillCurrentEmbeddings(db: D1Database, env: WorkerEnv, userId: string, cursor: string, limit: number) {
+  const config = await getUserModelConfig(db, userId);
+  const space = embeddingSpaceForRoute(config.embedding);
+  if (!space) return null;
+  const { results } = await db.prepare(`SELECT m.id,m.version,m.content FROM memories m
+    WHERE m.user_id=? AND m.id>? AND m.status='active' AND m.review_status IN ('confirmed','unreviewed')
+      AND NOT EXISTS (SELECT 1 FROM memory_vectors v WHERE v.user_id=m.user_id AND v.memory_id=m.id
+        AND v.memory_version=m.version AND v.embedding_space_id=?) ORDER BY m.id LIMIT ?`)
+    .bind(userId, cursor, space.embeddingSpaceId, limit + 1).all<{id:string;version:number;content:string}>();
+  const page = results.slice(0,limit);
+  let indexed = 0, failed = 0;
+  for (const m of page) {
+    const embedded = await embedTextForUser(db, env, userId, m.content, config);
+    if (!embedded) { failed++; continue; }
+    const current = await db.prepare(`SELECT 1 FROM memories WHERE user_id=? AND id=? AND version=?
+      AND status='active' AND review_status IN ('confirmed','unreviewed')`).bind(userId,m.id,m.version).first();
+    if (!current) { failed++; continue; }
+    try {
+      await db.batch(upsertMemoryVectorStatements(db,{userId,memoryId:m.id,memoryVersion:m.version,
+        embeddingSpaceId:space.embeddingSpaceId,vector:embedded.vector,nowMs:Date.now(),hasRemoteVectorize:!!env.VECTORIZE}));
+      indexed++;
+    } catch { failed++; }
+  }
+  return { indexed, failed, nextCursor: results.length > limit ? page.at(-1)!.id : null, embeddingSpaceId:space.embeddingSpaceId };
 }
 
 // --- Episodic Memory Store ---

@@ -53,6 +53,7 @@ import {
   APPROVED_PROVIDER_ENDPOINTS,
   callChatModel,
   DEFAULT_MODEL_ROUTING,
+  embeddingSpaceForRoute,
   estimateCostUsd,
   getDecryptedProviderKey,
   releaseSpendReservation,
@@ -61,6 +62,8 @@ import {
 } from './gateway/providers.js';
 import {
   appendEpisode,
+  backfillCurrentEmbeddings,
+  embedTextForUser,
   createConversation,
   createMemory,
   deleteMemory,
@@ -800,6 +803,13 @@ export function createApp() {
       extraction: parsed.data.extraction ?? current.extraction,
       embedding: parsed.data.embedding ?? current.embedding,
     };
+    if (parsed.data.embedding) {
+      if (!embeddingSpaceForRoute(next.embedding)) return c.json({ error: 'unsupported_embedding_route' }, 422);
+      if (JSON.stringify(next.embedding) !== JSON.stringify(current.embedding)
+          && !await embedTextForUser(c.env.DB, c.env, auth.userId, 'PME embedding probe', next)) {
+        return c.json({ error: 'embedding_probe_failed' }, 422);
+      }
+    }
     const now = Date.now();
     await c.env.DB.prepare(
       `INSERT INTO model_configs (user_id, chat_json, extraction_json, embedding_json, updated_at)
@@ -827,6 +837,16 @@ export function createApp() {
     }
 
     return c.json({ config: next, dailyUsdLimit: nextLimit });
+  });
+
+  api.post('/models/embeddings/backfill', async (c) => {
+    const auth = c.get('auth')!;
+    if (auth.actorType !== 'user') return c.json({ error: 'owner_session_required' }, 403);
+    const parsed = z.object({ cursor: z.string().max(128).default(''), limit: z.number().int().min(1).max(6).default(4) })
+      .strict().safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    const page = await backfillCurrentEmbeddings(c.env.DB, c.env, auth.userId, parsed.data.cursor, parsed.data.limit);
+    return page ? c.json(page) : c.json({ error: 'unsupported_embedding_route' }, 422);
   });
 
   api.post('/models/keys', async (c) => {

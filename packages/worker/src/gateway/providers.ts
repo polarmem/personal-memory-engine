@@ -191,13 +191,24 @@ export async function callChatModel(p: Access & { route: ModelRoutingConfig['cha
   if (typeof content !== 'string' || !content.trim()) throw new Error(`Empty ${provider} chat response`);
   return { content, provider, modelId, inputTokens: count(input,approx(JSON.stringify(p.messages))), outputTokens: count(output,approx(content)), latencyMs: Date.now()-start };
 }
+export function embeddingSpaceForRoute(route: ModelRoutingConfig['embedding']) {
+  const { provider, model } = route;
+  const dimensions = route.params.dimensions ?? (provider === 'mock' ? 128 : provider === 'workers_ai' ? 1024 : 1536);
+  if (!Number.isSafeInteger(dimensions) || dimensions <= 0 || dimensions > 65536) return null;
+  if (provider === 'workers_ai' ? model !== '@cf/baai/bge-m3' || dimensions !== 1024
+    : provider === 'mock' ? model !== 'hash-v1'
+    : !['openai','gemini','ollama'].includes(provider)) return null;
+  return { dimensions, embeddingSpaceId: provider + ':' + model + ':' + dimensions };
+}
+
 export async function callEmbeddingModel(p: Access & { route: ModelRoutingConfig['embedding']; text: string }) {
   const start = Date.now();
   const provider = p.route.provider;
   const modelId = p.route.model;
-  const dimensions = p.route.params.dimensions ?? (provider === 'mock' ? 128 : provider === 'workers_ai' ? 1024 : 1536);
+  const space = embeddingSpaceForRoute(p.route);
+  if (!space) return null;
+  const { dimensions } = space;
   try {
-    if (!Number.isSafeInteger(dimensions) || dimensions <= 0 || dimensions > 65536) return null;
     let raw: unknown;
     let input: unknown;
     if (provider === 'mock') {
@@ -225,6 +236,6 @@ export async function callEmbeddingModel(p: Access & { route: ModelRoutingConfig
     if (raw.length !== dimensions || !raw.every(Number.isFinite)) return null;
     const vector = Float32Array.from(raw);
     if (!vector.every(Number.isFinite)) return null;
-    return { vector, embeddingSpaceId: `${provider}:${modelId}:${dimensions}`, dimensions, inputTokens: count(input,approx(p.text)), latencyMs: Date.now()-start };
+    return { vector, ...space, inputTokens: count(input,approx(p.text)), latencyMs: Date.now()-start };
   } catch { return null; }
 }
