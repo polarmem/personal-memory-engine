@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watchEffect } from 'vue';
 import {
   Activity,
-  Brain,
+  ArrowRight,
+  PanelLeft,
+  Eye, EyeOff,
   Clock,
   Cpu,
   Database,
@@ -17,6 +19,8 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-vue-next';
+import Mark from './Mark.vue';
+import Landscape from './Landscape.vue';
 import type { ModelRoutingConfig, ProviderId, User } from '@pme/shared';
 import { api, ApiError } from './api/client';
 import { useI18n } from './utils/i18n';
@@ -72,21 +76,57 @@ const QUICK_MODELS: Array<{ provider: ProviderId; model: string; label: string }
 
 const { locale, toggleLocale, tx } = useI18n();
 
-const viewTitle = computed(() => {
-  const map: Record<ViewKey, [string, string]> = {
-    chat: ['AI 聊天工作台 · Chat Workbench', 'Chat Workbench'],
-    profile: ['个人画像 · Personal Profile', 'Personal Profile'],
-    timeline: ['历史对话时间轴 · Episodic Timeline', 'Episodic Timeline'],
-    memories: ['个人记忆管理中心 · Memory Registry', 'Memory Registry'],
-    graph: ['交互式知识图谱 · Memory Graph', 'Interactive Memory Graph'],
-    retrieval: ['记忆检索可视化 · Retrieval Lab', 'Retrieval Lab'],
-    consolidation: ['记忆提取与巩固 · Consolidation', 'Memory Consolidation'],
-    models: ['模型网关与成本监控 · Models & Spend', 'Models & Spend'],
-    privacy: ['数据便携、隐私与 MCP · Privacy & MCP', 'Privacy, Backup & MCP'],
-  };
-  const pair = map[activeView.value];
-  return locale.value === 'en' ? pair[1] : pair[0];
+const groups = computed(() => [
+  { title: tx('工作区', 'Workspace'), views: ['chat', 'profile', 'timeline'] as const },
+  { title: tx('记忆引擎', 'Memory'), views: ['memories', 'graph', 'retrieval', 'consolidation'] as const },
+  { title: tx('设置', 'Settings'), views: ['models', 'privacy'] as const },
+]);
+const pages = computed(() => ({
+  chat: { label: tx('对话', 'Chat'), icon: MessageSquare },
+  profile: { label: tx('个人画像', 'Profile'), icon: UserIcon },
+  timeline: { label: tx('时间轴', 'Timeline'), icon: Clock },
+  memories: { label: tx('记忆库', 'Memories'), icon: Database },
+  graph: { label: tx('知识图谱', 'Knowledge graph'), icon: Network },
+  retrieval: { label: tx('检索实验室', 'Retrieval lab'), icon: Search },
+  consolidation: { label: tx('记忆巩固', 'Consolidation'), icon: Activity },
+  models: { label: tx('模型与用量', 'Models & usage'), icon: Cpu },
+  privacy: { label: tx('隐私与 MCP', 'Privacy & MCP'), icon: Shield },
+}));
+const reveal = ref(false);
+const switching = ref(false);
+const switchError = ref('');
+const compact = ref(false);
+const drawer = ref<HTMLElement>();
+const menuToggle = ref<HTMLButtonElement>();
+const content = ref<HTMLElement>();
+const narrow = window.matchMedia('(max-width: 900px)');
+const isMobile = ref(narrow.matches);
+
+watchEffect(() => {
+  document.documentElement.lang = locale.value === 'zh' ? 'zh-CN' : 'en';
+  document.title = (user.value ? pages.value[activeView.value].label : tx('个人记忆引擎','Personal Memory Engine')) + ' · PME';
 });
+
+function onResize() {
+  isMobile.value = narrow.matches;
+  mobileDrawerOpen.value = false;
+}
+onUnmounted(() => narrow.removeEventListener('change', onResize));
+async function openNav() {
+  mobileDrawerOpen.value = true;
+  await nextTick();
+  drawer.value?.querySelector<HTMLElement>('.active')?.focus();
+}
+async function closeNav() {
+  mobileDrawerOpen.value = false;
+  await nextTick();
+  menuToggle.value?.focus();
+}
+function chooseMode(mode: 'login' | 'register') {
+  authMode.value = mode;
+  reveal.value = false;
+  authError.value = '';
+}
 
 const currentQuickModelKey = computed(() => {
   if (!modelConfig.value) return 'mock::pme-synthetic-v1';
@@ -121,6 +161,7 @@ async function refreshGlobalTelemetry() {
     pendingCount.value = prof.pendingConfirmationCount;
     modelConfig.value = cfg.config;
     todayUsd.value = usage.todayUsd;
+    if (user.value) user.value.dailyUsdLimit = usage.dailyUsdLimit;
   } catch {
     // non-fatal background telemetry refresh
   }
@@ -129,7 +170,9 @@ async function refreshGlobalTelemetry() {
 async function switchQuickModel(event: Event) {
   const val = (event.target as HTMLSelectElement).value;
   const [provider, model] = val.split('::') as [ProviderId, string];
-  if (!provider || !model) return;
+  if (!provider || !model || switching.value) return;
+  switching.value = true;
+  switchError.value = '';
   try {
     const existingParams = modelConfig.value?.chat.params ?? { temperature: 0.4 };
     const res = await api.updateModelConfig({
@@ -137,7 +180,10 @@ async function switchQuickModel(event: Event) {
     });
     modelConfig.value = res.config;
   } catch (err) {
-    console.error('Failed to switch model:', err);
+    (event.target as HTMLSelectElement).value = currentQuickModelKey.value;
+    switchError.value = err instanceof ApiError ? err.message : tx('模型切换失败','Could not switch model');
+  } finally {
+    switching.value = false;
   }
 }
 
@@ -159,6 +205,8 @@ async function handleAuthSubmit() {
     api.setSession(res.csrfToken, res.sessionToken ?? '');
     user.value = res.user;
     authPassword.value = '';
+    authBootstrap.value = '';
+    reveal.value = false;
     await refreshGlobalTelemetry();
   } catch (err) {
     if (err instanceof ApiError) {
@@ -167,7 +215,7 @@ async function handleAuthSubmit() {
         authMode.value = 'login';
       }
     } else {
-      authError.value = '网络请求失败，请检查后端 Worker 服务状态';
+      authError.value = tx('无法连接服务，请稍后重试。', 'Connection failed. Please try again.');
     }
   } finally {
     authSubmitting.value = false;
@@ -181,15 +229,26 @@ async function handleLogout() {
     // ignore
   }
   api.clearSession();
+  mobileDrawerOpen.value = false;
+  activeView.value = 'chat';
+  modelConfig.value = null;
+  pendingCount.value = 0;
+  todayUsd.value = 0;
+  switchError.value = '';
   user.value = null;
 }
 
 function selectView(v: ViewKey) {
   activeView.value = v;
   mobileDrawerOpen.value = false;
+  void nextTick(() => {
+    content.value?.scrollTo(0, 0);
+    content.value?.focus({ preventScroll: true });
+  });
 }
 
 onMounted(async () => {
+  narrow.addEventListener('change', onResize);
   try {
     const saved = localStorage.getItem('pme_theme');
     if (saved === 'dark' || saved === 'light') {
@@ -215,319 +274,124 @@ onMounted(async () => {
 </script>
 
 <template>
-  <!-- Loading -->
-  <div v-if="checkingAuth" class="auth-screen">
-    <div class="auth-card panel">
-      <div class="panel-body mono" style="text-align: center; color: var(--ink-secondary)">
-        INITIALIZING PERSONAL MEMORY ENGINE…
-      </div>
-    </div>
-  </div>
+  <div v-if="checkingAuth" class="splash" role="status" :aria-label="tx('载入中', 'Loading')"><Mark /></div>
 
-  <!-- Default-Deny Auth Gate (Architectural Split-Screen Vault) -->
-  <div v-else-if="!user" class="auth-viewport">
-    <div class="auth-grid-bg" aria-hidden="true" />
-    <div class="auth-ambient-glow" aria-hidden="true" />
-
-    <div class="auth-topbar">
-      <div class="brand-mark">
-        <span class="brand-emblem"><Brain :size="15" /></span>
-        <span>Personal Memory Engine</span>
-        <span class="brand-tag">HWM-L1</span>
-      </div>
-      <div style="display: flex; gap: 6px; align-items: center">
-        <button class="btn btn-ghost btn-sm mono" @click="toggleLocale" title="Switch Language">
+  <div v-else-if="!user" class="gate">
+    <header class="gate-header">
+      <div class="signature"><Mark /> PME <span>Personal Memory Engine</span></div>
+      <div class="toolbar">
+        <button class="btn btn-ghost locale-toggle" @click="toggleLocale" aria-label="Switch language">
           {{ locale === 'en' ? '中文' : 'EN' }}
         </button>
-        <button class="btn btn-ghost btn-sm" @click="toggleTheme" :title="tx('切换深色/浅色模式', 'Toggle Light/Dark Theme')">
-          <Sun v-if="theme === 'dark'" :size="15" />
-          <Moon v-else :size="15" />
-        </button>
-      </div>
-    </div>
-
-    <div class="auth-stage">
-      <!-- Left Editorial Constellation Hero -->
-      <section class="auth-hero">
-        <div class="hero-kicker mono">
-          <span class="status-dot" />
-          HIERARCHICAL WORLD MEMORY · LAYER 1
-        </div>
-
-        <h1 class="hero-title">
-          Your personal memory,<br />
-          <span class="hero-title-accent">independent of every AI vendor.</span>
-        </h1>
-
-        <p class="hero-desc">
-          {{
-            tx(
-              '持续积累你的偏好、知识背景、人生经历与长期目标。无论切换 DeepSeek、Gemini、OpenAI、Claude、Workers AI 还是本地 Ollama，记忆始终完整继承、可溯源、受加密保护。',
-              'Continuously accumulate, structure, and verify your preferences, knowledge, projects, and relationships. Switch freely across DeepSeek, Gemini, OpenAI, Claude, Workers AI, or Ollama—your memory stays encrypted, traceable, and yours.',
-            )
-          }}
-        </p>
-
-        <!-- Animated Orbital Memory Constellation SVG -->
-        <div class="constellation-frame" aria-hidden="true">
-          <svg viewBox="0 0 420 210" class="constellation-svg">
-            <defs>
-              <radialGradient id="coreHalo" cx="50%" cy="50%" r="50%">
-                <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34" />
-                <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
-              </radialGradient>
-            </defs>
-
-            <!-- Subtle precision grid crosshairs -->
-            <line x1="210" y1="8" x2="210" y2="202" class="svg-axis" />
-            <line x1="16" y1="105" x2="404" y2="105" class="svg-axis" />
-
-            <!-- Concentric orbital tracks -->
-            <ellipse cx="210" cy="105" rx="168" ry="74" class="svg-orbit svg-orbit-outer" />
-            <ellipse cx="210" cy="105" rx="112" ry="50" class="svg-orbit svg-orbit-mid" />
-            <circle cx="210" cy="105" r="46" fill="url(#coreHalo)" />
-
-            <!-- Synaptic edges -->
-            <g class="svg-links">
-              <line x1="210" y1="105" x2="74" y2="54" />
-              <line x1="210" y1="105" x2="346" y2="56" />
-              <line x1="210" y1="105" x2="88" y2="162" />
-              <line x1="210" y1="105" x2="334" y2="158" />
-              <line x1="74" y1="54" x2="88" y2="162" class="svg-link-dim" />
-              <line x1="346" y1="56" x2="334" y2="158" class="svg-link-dim" />
-            </g>
-
-            <!-- Traveling memory retrieval pulses -->
-            <circle r="3" class="svg-pulse">
-              <animateMotion dur="4.2s" repeatCount="indefinite" path="M 74 54 L 210 105 L 346 56" />
-            </circle>
-            <circle r="2.6" class="svg-pulse svg-pulse-2">
-              <animateMotion dur="5.4s" repeatCount="indefinite" path="M 334 158 L 210 105 L 88 162" />
-            </circle>
-
-            <!-- Semantic satellite nodes -->
-            <g class="svg-node">
-              <circle cx="74" cy="54" r="5" />
-              <text x="74" y="39" text-anchor="middle">EPISODIC</text>
-            </g>
-            <g class="svg-node">
-              <circle cx="346" cy="56" r="5" />
-              <text x="346" y="41" text-anchor="middle">SEMANTIC</text>
-            </g>
-            <g class="svg-node">
-              <circle cx="88" cy="162" r="5" />
-              <text x="88" y="182" text-anchor="middle">GRAPH · 2-HOP</text>
-            </g>
-            <g class="svg-node">
-              <circle cx="334" cy="158" r="5" />
-              <text x="334" y="178" text-anchor="middle">MCP · 2025-03</text>
-            </g>
-
-            <!-- Central Core -->
-            <circle cx="210" cy="105" r="22" class="svg-core-ring" />
-            <circle cx="210" cy="105" r="8" class="svg-core-dot" />
-            <text x="210" y="143" text-anchor="middle" class="svg-core-label">PME VAULT</text>
-          </svg>
-        </div>
-
-        <div class="hero-specs mono">
-          <div class="spec-pill">D1 + FTS5 + BGE-M3</div>
-          <div class="spec-pill">AES-256-GCM KEY VAULT</div>
-          <div class="spec-pill">ZERO-LOCK-IN MCP</div>
-        </div>
-      </section>
-
-      <!-- Right Frosted Auth Card -->
-      <section class="auth-card-wrap">
-        <div class="auth-card">
-          <div class="auth-card-rim" aria-hidden="true" />
-          <div class="auth-card-head">
-            <div class="auth-card-title">
-              {{ authMode === 'login' ? tx('解锁你的个人记忆空间', 'Unlock Your Memory Vault') : tx('初始化所有者空间', 'Initialize Owner Workspace') }}
-            </div>
-            <div class="auth-card-sub">
-              {{ tx('默认拒绝匿名访问 · PBKDF2-SHA256 · 服务端加密密钥库', 'Default-Deny Auth · PBKDF2-SHA256 · AES-256-GCM Key Vault') }}
-            </div>
-          </div>
-
-          <div class="auth-segmented">
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: authMode === 'login' }"
-              @click="authMode = 'login'; authError = ''"
-            >
-              {{ tx('登录 · Sign In', 'Sign In') }}
-            </button>
-            <button
-              type="button"
-              class="seg-btn"
-              :class="{ active: authMode === 'register' }"
-              @click="authMode = 'register'; authError = ''"
-            >
-              {{ tx('注册 · Register', 'Register') }}
-            </button>
-          </div>
-
-          <form @submit.prevent="handleAuthSubmit" class="auth-form">
-            <label class="field-label">
-              <span>Owner Email</span>
-              <input
-                v-model="authEmail"
-                type="email"
-                class="input auth-input"
-                required
-                autocomplete="username"
-                placeholder="you@example.com"
-              />
-            </label>
-            <label class="field-label">
-              <span>Password <span class="mono" style="color: var(--ink-muted)">(min 12 chars)</span></span>
-              <input
-                v-model="authPassword"
-                type="password"
-                class="input auth-input"
-                required
-                :minlength="authMode === 'register' ? 12 : 1"
-                autocomplete="current-password"
-                :placeholder="tx('输入密码…', 'Enter password…')"
-              />
-            </label>
-            <label v-if="authMode === 'register'" class="field-label">
-              <span>Bootstrap Secret <span style="color: var(--ink-muted)">{{ tx('(邀请保护密钥)', '(optional invite key)') }}</span></span>
-              <input v-model="authBootstrap" type="password" class="input auth-input" :placeholder="tx('输入服务器配置的邀请密钥', 'Enter bootstrap secret if configured')" />
-            </label>
-
-            <div v-if="authError" class="alert-banner alert-warn">{{ authError }}</div>
-
-            <button type="submit" class="btn btn-primary auth-submit-btn" :disabled="authSubmitting">
-              {{ authSubmitting ? 'Authenticating…' : authMode === 'register' ? tx('创建个人记忆空间', 'Create Memory Vault') : tx('进入工作空间', 'Enter Workspace') }}
-            </button>
-          </form>
-
-          <div class="auth-card-foot mono">
-            <span>HTTPS ONLY</span>
-            <span>·</span>
-            <span>MULTI-MODEL</span>
-            <span>·</span>
-            <span>SOVEREIGN DATA</span>
-          </div>
-        </div>
-      </section>
-    </div>
-  </div>
-
-  <!-- Authenticated Workspace Shell -->
-  <div v-else class="app-shell">
-    <div
-      class="drawer-backdrop"
-      :class="{ open: mobileDrawerOpen }"
-      @click="mobileDrawerOpen = false"
-    />
-
-    <aside class="sidebar" :class="{ open: mobileDrawerOpen }">
-      <div class="brand-bar">
-        <div class="brand-mark">
-          <span class="brand-emblem"><Brain :size="14" /></span>
-          <span>PME</span>
-          <span class="brand-tag">HWM-L1</span>
-        </div>
-        <button class="btn btn-ghost btn-sm mobile-menu-btn" @click="mobileDrawerOpen = false">
-          <X :size="15" />
-        </button>
-      </div>
-
-      <nav style="flex: 1">
-        <div class="nav-group">
-          <div class="nav-group-label">Workspace</div>
-          <button class="nav-item" :class="{ active: activeView === 'chat' }" @click="selectView('chat')">
-            <span class="nav-item-left"><MessageSquare :size="14" /> {{ tx('AI 聊天工作台', 'Chat Workbench') }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'profile' }" @click="selectView('profile')">
-            <span class="nav-item-left"><UserIcon :size="14" /> {{ tx('个人画像', 'Personal Profile') }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'timeline' }" @click="selectView('timeline')">
-            <span class="nav-item-left"><Clock :size="14" /> {{ tx('对话时间轴', 'Episodic Timeline') }}</span>
-          </button>
-        </div>
-
-        <div class="nav-group">
-          <div class="nav-group-label">Memory Engine</div>
-          <button class="nav-item" :class="{ active: activeView === 'memories' }" @click="selectView('memories')">
-            <span class="nav-item-left"><Database :size="14" /> {{ tx('记忆管理中心', 'Memory Registry') }}</span>
-            <span v-if="pendingCount > 0" class="nav-badge" :title="tx('待确认推断', 'Pending confirmation')">{{ pendingCount }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'graph' }" @click="selectView('graph')">
-            <span class="nav-item-left"><Network :size="14" /> {{ tx('交互式知识图谱', 'Memory Graph') }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'retrieval' }" @click="selectView('retrieval')">
-            <span class="nav-item-left"><Search :size="14" /> {{ tx('记忆检索可视化', 'Retrieval Lab') }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'consolidation' }" @click="selectView('consolidation')">
-            <span class="nav-item-left"><Activity :size="14" /> {{ tx('提取与巩固记录', 'Consolidation') }}</span>
-          </button>
-        </div>
-
-        <div class="nav-group">
-          <div class="nav-group-label">Infrastructure</div>
-          <button class="nav-item" :class="{ active: activeView === 'models' }" @click="selectView('models')">
-            <span class="nav-item-left"><Cpu :size="14" /> {{ tx('模型配置与成本', 'Models & Spend') }}</span>
-          </button>
-          <button class="nav-item" :class="{ active: activeView === 'privacy' }" @click="selectView('privacy')">
-            <span class="nav-item-left"><Shield :size="14" /> {{ tx('数据隐私与 MCP', 'Privacy & MCP') }}</span>
-          </button>
-        </div>
-      </nav>
-
-      <div class="sidebar-footer">
-        <div class="mono" style="font-size: 11px; color: var(--ink-secondary); overflow: hidden; text-overflow: ellipsis">
-          {{ user.email }}
-        </div>
-        <button class="btn btn-ghost btn-sm" @click="handleLogout" :title="tx('退出登录', 'Sign out')">
-          <LogOut :size="13" />
-        </button>
-      </div>
-    </aside>
-
-    <header class="topbar">
-      <div class="topbar-left">
-        <button class="btn btn-ghost btn-sm mobile-menu-btn" @click="mobileDrawerOpen = true">
-          <Menu :size="16" />
-        </button>
-        <h1 class="view-title">{{ viewTitle }}</h1>
-      </div>
-
-      <div class="topbar-right">
-        <select
-          class="select mono quick-model-select"
-          :value="currentQuickModelKey"
-          @change="switchQuickModel"
-          :title="tx('切换对话模型（记忆完全共享继承）', 'Switch chat model (memory is shared across all vendors)')"
-        >
-          <option v-if="hasCustomQuickModel && modelConfig" :value="currentQuickModelKey">
-            {{ modelConfig.chat.provider }} · {{ modelConfig.chat.model }}
-          </option>
-          <option v-for="m in QUICK_MODELS" :key="`${m.provider}::${m.model}`" :value="`${m.provider}::${m.model}`">
-            {{ m.label }}
-          </option>
-        </select>
-
-        <span class="chip chip-neutral mono spend-pill" :title="tx('今日累计费用 / 每日上限', 'Today spend / Daily USD cap')">
-          ${{ todayUsd.toFixed(4) }} / ${{ user.dailyUsdLimit.toFixed(2) }}
-        </span>
-
-        <button class="btn btn-ghost btn-sm mono" @click="toggleLocale" title="Switch Language">
-          {{ locale === 'en' ? '中文' : 'EN' }}
-        </button>
-
-        <button class="btn btn-ghost btn-sm" @click="toggleTheme" :title="tx('切换深色/浅色模式', 'Toggle Light/Dark Theme')">
-          <Sun v-if="theme === 'dark'" :size="14" />
-          <Moon v-else :size="14" />
+        <button class="btn btn-ghost theme-toggle" @click="toggleTheme" :aria-label="tx('切换主题','Toggle theme')">
+          <Sun v-if="theme === 'dark'" :size="18"/><Moon v-else :size="18"/>
         </button>
       </div>
     </header>
+    <div class="print" aria-hidden="true">
+      <div class="print-copy">
+        <div class="folio">01 <span/> HWM &nbsp; / &nbsp; PME</div>
+        <p>{{ tx('记忆自有来处。', 'A place for memory.') }}</p>
+        <span>{{ tx('换一个模型，接着上次的对话。', 'Switch models. Keep the thread.') }}</span>
+      </div>
+      <Landscape/>
+    </div>
+    <main class="gate-form">
+      <div class="auth-card">
+        <h1>{{ authMode === 'login' ? tx('欢迎回来', 'Welcome back') : tx('创建账户', 'Create an account') }}</h1>
+        <p>{{ authMode === 'login' ? tx('登录你的个人记忆空间。', 'Sign in to your personal memory space.') : tx('设置所有者邮箱与密码。', 'Set your owner email and password.') }}</p>
+        <form class="auth-form" @submit.prevent="handleAuthSubmit">
+          <label class="field">
+            {{ tx('邮箱','Email') }}
+            <input class="input auth-input" v-model="authEmail" type="email" required autocomplete="username" placeholder="you@example.com" />
+          </label>
+          <div class="field">
+            <label for="auth-pw">{{ tx('密码','Password') }}</label>
+            <div class="secret">
+              <input id="auth-pw" class="input auth-input" v-model="authPassword" :type="reveal ? 'text' : 'password'" required
+                :minlength="authMode === 'register' ? 12 : 1" :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'"
+                :placeholder="authMode === 'register' ? tx('至少 12 位', 'At least 12 characters') : tx('输入密码', 'Enter password')" />
+              <button type="button" class="btn btn-ghost" :aria-label="reveal ? tx('隐藏密码','Hide password') : tx('显示密码','Show password')" @click="reveal = !reveal">
+                <EyeOff v-if="reveal" :size="17"/><Eye v-else :size="17"/>
+              </button>
+            </div>
+          </div>
+          <label v-if="authMode === 'register'" class="field">
+            {{ tx('邀请密钥（如已配置）','Invitation key (if required)') }}
+            <input v-model="authBootstrap" type="password" class="input auth-input" autocomplete="off" placeholder="Bootstrap Secret" />
+          </label>
+          <div v-if="authError" role="alert" class="alert-banner alert-warn">{{ authError }}</div>
+          <button class="btn btn-primary auth-submit-btn" type="submit" :disabled="authSubmitting">
+            {{ authSubmitting ? tx('验证中…','Checking…') : authMode === 'register' ? tx('创建账户','Create account') : tx('登录','Sign in') }}
+            <ArrowRight :size="17" />
+          </button>
+        </form>
+        <div class="gate-alternative">
+          {{ authMode === 'login' ? tx('第一次使用？','New here?') : tx('已有账户？','Have an account?') }}
+          <button type="button" class="text-button seg-btn" :disabled="authSubmitting"
+            @click="chooseMode(authMode === 'login' ? 'register' : 'login')">
+            {{ authMode === 'login' ? tx('注册', 'Create an account') : tx('登录','Sign in') }}
+          </button>
+        </div>
+      </div>
+    </main>
+  </div>
 
-    <main class="workspace-main">
+  <div v-else class="app-shell" :class="{ compact: compact && !isMobile }" @keydown.esc="mobileDrawerOpen && closeNav()">
+    <div v-if="mobileDrawerOpen" class="drawer-backdrop" @click="closeNav" />
+    <aside ref="drawer" class="sidebar" :class="{ open: mobileDrawerOpen }" id="workspace-navigation"
+      :inert="isMobile && !mobileDrawerOpen" :aria-label="tx('导航','Navigation')">
+      <div class="brand-bar">
+        <div class="signature"><Mark /><span>PME</span></div>
+        <button v-if="isMobile" class="btn btn-ghost mobile-menu-btn" :aria-label="tx('关闭菜单','Close navigation')" @click="closeNav"><X :size="19"/></button>
+      </div>
+      <nav>
+        <section v-for="group in groups" :key="group.views[0]" class="nav-group" :aria-label="group.title">
+          <h2 class="nav-group-label">{{ group.title }}</h2>
+          <button v-for="id in group.views" :key="id" class="nav-item" :class="{ active: activeView === id }"
+            :data-view="id" :aria-current="activeView === id ? 'page' : undefined" :title="pages[id].label" :aria-label="pages[id].label" @click="selectView(id)">
+            <component :is="pages[id].icon" :size="17" />
+            <span>{{ pages[id].label }}</span>
+            <span v-if="id === 'memories' && pendingCount" class="nav-badge" :title="tx('待确认', 'Pending review')">{{ pendingCount }}</span>
+          </button>
+        </section>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="identity">
+          <span class="avatar">{{ user.email.slice(0,1).toUpperCase() }}</span>
+          <span class="account">{{ user.email }}</span>
+        </div>
+        <button class="btn btn-ghost" @click="handleLogout" :aria-label="tx('退出登录', 'Sign out')" :title="tx('退出登录', 'Sign out')"><LogOut :size="16" /></button>
+      </div>
+    </aside>
+    <header class="topbar" :inert="mobileDrawerOpen">
+      <div class="toolbar title-group">
+        <button v-if="isMobile" ref="menuToggle" class="btn btn-ghost mobile-menu-btn" @click="openNav"
+          :aria-expanded="mobileDrawerOpen" aria-controls="workspace-navigation" :aria-label="tx('打开导航','Open navigation')"><Menu :size="19" /></button>
+        <button v-else class="btn btn-ghost" @click="compact = !compact" :aria-expanded="!compact" aria-controls="workspace-navigation"
+          :aria-label="tx('展开或收起导航','Toggle sidebar')"><PanelLeft :size="17" /></button>
+        <h1 class="view-title">{{ pages[activeView].label }}</h1>
+      </div>
+      <div class="toolbar topbar-right">
+        <select class="select quick-model-select" :value="currentQuickModelKey" @change="switchQuickModel"
+          :disabled="switching || !modelConfig" :aria-label="tx('对话模型','Chat model')" :title="modelConfig?.chat.model">
+          <option v-if="!modelConfig" :value="currentQuickModelKey">{{ tx('模型未就绪','No model') }}</option>
+          <option v-else-if="hasCustomQuickModel" :value="currentQuickModelKey">{{ modelConfig.chat.provider }} · {{ modelConfig.chat.model }}</option>
+          <option v-for="m in QUICK_MODELS" :key="m.provider + m.model" :value="m.provider + '::' + m.model">{{ m.label }}</option>
+        </select>
+        <span class="spend-pill mono" :title="tx('今日费用 / 每日上限','Today / daily limit')">
+          ${{ todayUsd.toFixed(4) }} / ${{ user.dailyUsdLimit.toFixed(2) }}
+        </span>
+        <button class="btn btn-ghost locale-toggle" @click="toggleLocale" aria-label="Switch language">{{ locale === 'en' ? '中文' : 'EN' }}</button>
+        <button class="btn btn-ghost theme-toggle" @click="toggleTheme" :aria-label="tx('切换主题','Toggle theme')">
+          <Sun v-if="theme === 'dark'" :size="17" /><Moon v-else :size="17" />
+        </button>
+      </div>
+    </header>
+    <main class="workspace-main" ref="content" tabindex="-1" :inert="mobileDrawerOpen" :aria-label="pages[activeView].label">
+      <div v-if="switchError" role="alert" class="alert-banner alert-warn">{{ switchError }}
+        <button class="text-button" @click="switchError = ''">{{ tx('关闭','Dismiss') }}</button>
+      </div>
       <ChatWorkbenchView
         v-if="activeView === 'chat'"
         :active-model="modelConfig?.chat ?? null"
@@ -537,7 +401,7 @@ onMounted(async () => {
         v-else-if="activeView === 'memories'"
         @telemetry-changed="refreshGlobalTelemetry"
       />
-      <ProfileView v-else-if="activeView === 'profile'" />
+      <ProfileView v-else-if="activeView === 'profile'" @telemetry-changed="refreshGlobalTelemetry" />
       <TimelineView v-else-if="activeView === 'timeline'" @telemetry-changed="refreshGlobalTelemetry" />
       <KnowledgeGraphView v-else-if="activeView === 'graph'" />
       <RetrievalLabView v-else-if="activeView === 'retrieval'" />
@@ -556,404 +420,3 @@ onMounted(async () => {
     </main>
   </div>
 </template>
-
-<style scoped>
-.auth-screen {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-
-.auth-viewport {
-  position: relative;
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-  overflow-x: hidden;
-  background: var(--bg-canvas);
-}
-
-.auth-grid-bg {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
-  background-size: 26px 26px;
-  opacity: 0.55;
-  mask-image: radial-gradient(ellipse 80% 70% at 50% 45%, #000 35%, transparent 100%);
-  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 45%, #000 35%, transparent 100%);
-}
-
-.auth-ambient-glow {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(620px circle at 22% 38%, var(--accent-soft), transparent 62%),
-    radial-gradient(480px circle at 82% 72%, rgba(84, 214, 163, 0.06), transparent 60%);
-}
-
-.auth-topbar {
-  position: relative;
-  z-index: 2;
-  height: 58px;
-  padding: 0 28px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  max-width: 1220px;
-  width: 100%;
-  margin: 0 auto;
-}
-
-.auth-stage {
-  position: relative;
-  z-index: 2;
-  flex: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 420px);
-  align-items: center;
-  gap: 52px;
-  max-width: 1180px;
-  width: 100%;
-  margin: 0 auto;
-  padding: 16px 28px 40px;
-}
-
-.auth-hero {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  animation: authFadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.hero-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  letter-spacing: 0.1em;
-  color: var(--ink-secondary);
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--fact-fg);
-  box-shadow: 0 0 10px var(--fact-fg);
-}
-
-.hero-title {
-  margin: 0;
-  font-size: clamp(28px, 3.6vw, 42px);
-  line-height: 1.14;
-  font-weight: 700;
-  letter-spacing: -0.035em;
-  color: var(--ink-primary);
-}
-
-.hero-title-accent {
-  color: var(--accent);
-}
-
-.hero-desc {
-  margin: 0;
-  max-width: 520px;
-  font-size: 13.5px;
-  line-height: 1.7;
-  color: var(--ink-secondary);
-}
-
-.constellation-frame {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  background: var(--bg-surface-translucent);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  padding: 10px 14px;
-  box-shadow: var(--shadow-md), var(--rim-highlight);
-  max-width: 510px;
-}
-
-.constellation-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-
-.svg-axis {
-  stroke: var(--border-subtle);
-  stroke-width: 1;
-  stroke-dasharray: 2 4;
-}
-
-.svg-orbit {
-  fill: none;
-  stroke: var(--border-strong);
-  stroke-width: 1;
-}
-
-.svg-orbit-outer {
-  stroke-dasharray: 4 6;
-  opacity: 0.65;
-}
-
-.svg-orbit-mid {
-  stroke-dasharray: 2 4;
-  opacity: 0.85;
-}
-
-.svg-links line {
-  stroke: var(--accent);
-  stroke-opacity: 0.32;
-  stroke-width: 1.15;
-}
-
-.svg-links .svg-link-dim {
-  stroke-opacity: 0.14;
-  stroke-dasharray: 3 4;
-}
-
-.svg-pulse {
-  fill: var(--accent);
-}
-
-.svg-pulse-2 {
-  fill: var(--fact-fg);
-}
-
-.svg-node circle {
-  fill: var(--bg-surface);
-  stroke: var(--accent);
-  stroke-width: 1.6;
-}
-
-.svg-node text {
-  fill: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-}
-
-.svg-core-ring {
-  fill: var(--bg-surface);
-  stroke: var(--accent);
-  stroke-width: 1.4;
-  stroke-opacity: 0.55;
-}
-
-.svg-core-dot {
-  fill: var(--accent);
-}
-
-.svg-core-label {
-  fill: var(--ink-primary);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-}
-
-.hero-specs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.spec-pill {
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--ink-secondary);
-}
-
-.auth-card-wrap {
-  width: 100%;
-  animation: authFadeUp 0.62s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both;
-}
-
-.auth-card {
-  position: relative;
-  width: 100%;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-translucent);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  padding: 26px 24px 20px;
-  box-shadow: var(--shadow-card), var(--rim-highlight);
-  overflow: hidden;
-}
-
-.auth-card-rim {
-  position: absolute;
-  top: 0;
-  left: 14%;
-  right: 14%;
-  height: 1.5px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  opacity: 0.85;
-}
-
-.auth-card-head {
-  margin-bottom: 18px;
-}
-
-.auth-card-title {
-  font-size: 18px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--ink-primary);
-}
-
-.auth-card-sub {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.auth-segmented {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 4px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-recessed);
-  border: 1px solid var(--border-subtle);
-  margin-bottom: 18px;
-}
-
-.seg-btn {
-  border: 0;
-  background: transparent;
-  color: var(--ink-secondary);
-  padding: 7px 10px;
-  border-radius: 4px;
-  font-size: 12.5px;
-  font-weight: 500;
-  font-family: inherit;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.seg-btn.active {
-  background: var(--bg-surface);
-  color: var(--ink-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-sm);
-}
-
-.auth-form {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.auth-input {
-  padding: 9px 11px;
-  font-size: 13.5px;
-}
-
-.auth-submit-btn {
-  width: 100%;
-  padding: 10px 14px;
-  font-size: 13.5px;
-  font-weight: 600;
-  margin-top: 4px;
-}
-
-.auth-card-foot {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border-subtle);
-  display: flex;
-  justify-content: center;
-  gap: 8px;
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  color: var(--ink-muted);
-}
-
-@keyframes authFadeUp {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.field-label {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-secondary);
-}
-
-.sidebar-footer {
-  padding: 10px 12px;
-  border-top: 1px solid var(--border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.quick-model-select {
-  width: auto;
-  max-width: 220px;
-  padding: 5px 9px;
-  font-size: 12px;
-  height: 32px;
-  flex-shrink: 1;
-}
-
-@media (max-width: 900px) {
-  .auth-topbar {
-    padding: 0 16px;
-  }
-
-  .auth-stage {
-    grid-template-columns: 1fr;
-    gap: 20px;
-    padding: 8px 16px 28px;
-    align-content: start;
-  }
-
-  .hero-desc,
-  .hero-specs {
-    display: none;
-  }
-
-  .constellation-frame {
-    max-width: 100%;
-    padding: 6px 10px;
-  }
-
-  .auth-card {
-    padding: 20px 18px 16px;
-  }
-}
-
-@media (max-width: 720px) {
-  .spend-pill {
-    display: none;
-  }
-
-  .quick-model-select {
-    max-width: 118px;
-    font-size: 11px;
-    padding: 3px 6px;
-  }
-}
-</style>

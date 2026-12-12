@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, watch } from 'vue';
-import { Plus, Send, ShieldAlert, Sparkles, Trash2 } from 'lucide-vue-next';
+import { Plus, ArrowUp, ShieldAlert, Sparkles, Trash2, ScanSearch, Search, LoaderCircle } from 'lucide-vue-next';
+import Mark from '../Mark.vue';
+import { category, statusLabel } from '../utils/labels';
+import { computed } from 'vue';
 import type { ConversationSession, Episode, ModelRoutingConfig } from '@pme/shared';
 import { api, ApiError, type ChatTurnResult } from '../api/client';
 import {
@@ -37,7 +40,7 @@ async function scrollToBottom(smooth = true) {
   await nextTick();
   const el = messagesContainer.value;
   if (!el) return;
-  el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  el.scrollTo({ top: el.scrollHeight, behavior: smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto' });
 }
 
 watch(mobilePane, (pane) => {
@@ -46,42 +49,100 @@ watch(mobilePane, (pane) => {
   }
 });
 
+const loading = ref(false);
+const creating = ref(false);
+const deleting = ref(false);
+const busy = computed(() => loading.value || creating.value || sending.value || deleting.value);
+const sessionSearch = ref('');
+const filtered = computed(() => conversations.value.filter(c =>
+  c.title.toLocaleLowerCase().includes(sessionSearch.value.trim().toLocaleLowerCase()),
+));
+const turnBudget = ref(0);
+const draftField = ref<HTMLTextAreaElement>();
+const current = computed(() => conversations.value.find(c => c.id === activeSessionId.value));
+const suggestions = computed(() => [
+  tx('上次我们聊到了哪里？', 'Where did we leave off?'),
+  tx('我最近在做哪些项目？', 'What am I working on?'),
+]);
+function onEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void handleSend();
+}
+
 async function loadConversations() {
-  const res = await api.listConversations();
-  conversations.value = res.conversations;
-  if (!activeSessionId.value && res.conversations.length > 0) {
-    await selectConversation(res.conversations[0]!.id);
+  loading.value = true;
+  errorMsg.value = '';
+  try {
+    const res = await api.listConversations();
+    conversations.value = res.conversations;
+    if (!activeSessionId.value && res.conversations[0]) await selectConversation(res.conversations[0].id);
+  } catch (error) {
+    errorMsg.value = error instanceof ApiError ? error.message : tx('无法获取会话列表。','Could not load chats.');
+  } finally {
+    loading.value = false;
   }
 }
 
 async function createNewConversation() {
-  const title = `Session ${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`;
+  const title = tx('新对话 ', 'Chat ') + new Date().toLocaleTimeString(locale.value === 'en' ? 'en-US' : 'zh-CN', { hour:'2-digit', minute:'2-digit' });
   const res = await api.createConversation(title);
   conversations.value.unshift(res.conversation);
   activeSessionId.value = res.conversation.id;
+  sessionSearch.value = '';
   episodes.value = [];
   latestTurn.value = null;
   mobilePane.value = 'chat';
 }
 
+async function newChat() {
+  if (busy.value) return;
+  creating.value = true;
+  errorMsg.value = '';
+  try {
+    await createNewConversation();
+    await nextTick();
+    draftField.value?.focus();
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : tx('新建对话失败。','Could not create chat.');
+  } finally {
+    creating.value = false;
+  }
+}
+
 async function selectConversation(id: string) {
-  activeSessionId.value = id;
+  errorMsg.value = '';
+  loading.value = true;
   mobilePane.value = 'chat';
-  const res = await api.listEpisodes({ sessionId: id, limit: 100 });
-  episodes.value = res.episodes;
-  await scrollToBottom(false);
+  try {
+    const res = await api.listEpisodes({ sessionId: id, limit: 100 });
+    if (activeSessionId.value !== id) latestTurn.value = null;
+    activeSessionId.value = id;
+    episodes.value = res.episodes;
+    await scrollToBottom(false);
+  } catch (err) {
+    errorMsg.value = err instanceof ApiError ? err.message : tx('无法读取对话，请重试。','Could not open chat. Try again.');
+  } finally {
+    loading.value = false;
+  }
 }
 
 async function handleDeleteConversation(conv: ConversationSession) {
-  if (!window.confirm(`确定要删除会话「${conv.title}」及其原始对话记录吗？\n（已提炼到「记忆管理中心」的长期记忆仍会保留）`)) {
+  if (busy.value || !window.confirm(tx(
+    '删除「' + conv.title + '」及原始对话？已提取的长期记忆会保留。',
+    'Delete “' + conv.title + '” and its messages? Extracted memories will be kept.',
+  ))) {
     return;
   }
   errorMsg.value = '';
   try {
+    deleting.value = true;
     await api.deleteConversation(conv.id);
     conversations.value = conversations.value.filter((c) => c.id !== conv.id);
     if (activeSessionId.value === conv.id) {
       latestTurn.value = null;
+      activeSessionId.value = null;
+      episodes.value = [];
       if (conversations.value.length > 0) {
         await selectConversation(conversations.value[0]!.id);
       } else {
@@ -91,13 +152,15 @@ async function handleDeleteConversation(conv: ConversationSession) {
     }
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '删除会话失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('删除会话失败','Could not delete chat');
+  } finally {
+    deleting.value = false;
   }
 }
 
 async function handleSend() {
   const text = messageInput.value.trim();
-  if (!text || sending.value) return;
+  if (!text || busy.value || !Number.isFinite(maxMemoryTokens.value) || maxMemoryTokens.value < 200 || maxMemoryTokens.value > 4000) return;
   errorMsg.value = '';
   sending.value = true;
 
@@ -106,25 +169,27 @@ async function handleSend() {
       await createNewConversation();
     }
     const sid = activeSessionId.value!;
+    const budget = maxMemoryTokens.value;
     const res = await api.sendChat({
       sessionId: sid,
       content: text,
-      maxMemoryTokens: maxMemoryTokens.value,
+      maxMemoryTokens: budget,
     });
-    messageInput.value = '';
+    if (messageInput.value.trim() === text) messageInput.value = '';
+    turnBudget.value = budget;
     latestTurn.value = res;
     episodes.value.push(res.userEpisode, res.assistantEpisode);
     await scrollToBottom(true);
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '发送消息失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('消息发送失败','Could not send message');
   } finally {
     sending.value = false;
   }
 }
 
 function formatTime(ms: number) {
-  return new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return new Date(ms).toLocaleTimeString(locale.value === 'en' ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
 function escapeHtml(text: string): string {
@@ -193,168 +258,111 @@ onMounted(loadConversations);
 
 <template>
   <div class="workbench">
-    <!-- Mobile Sub-Tab Switcher (<= 1120px) -->
     <div class="mobile-pane-tabs">
-      <button
-        type="button"
-        class="mobile-tab-btn"
-        :class="{ active: mobilePane === 'sessions' }"
-        @click="mobilePane = 'sessions'"
-      >
-        {{ tx('会话列表', 'Sessions') }} ({{ conversations.length }})
-      </button>
-      <button
-        type="button"
-        class="mobile-tab-btn"
-        :class="{ active: mobilePane === 'chat' }"
-        @click="mobilePane = 'chat'"
-      >
-        {{ tx('对话流', 'Chat') }}
-      </button>
-      <button
-        type="button"
-        class="mobile-tab-btn"
-        :class="{ active: mobilePane === 'inspector' }"
-        @click="mobilePane = 'inspector'"
-      >
-        {{ tx('记忆检查', 'Inspector') }}{{ latestTurn ? ` (${latestTurn.retrieval.memories.length})` : '' }}
-      </button>
+      <button class="mobile-tab-btn" :aria-pressed="mobilePane === 'sessions'" @click="mobilePane = 'sessions'">{{ tx('会话','Chats') }} · {{ conversations.length }}</button>
+      <button class="mobile-tab-btn" :aria-pressed="mobilePane === 'chat'" @click="mobilePane = 'chat'">{{ tx('对话','Chat') }}</button>
+      <button class="mobile-tab-btn" :aria-pressed="mobilePane === 'inspector'" @click="mobilePane = 'inspector'">{{ tx('记忆','Inspector') }}{{ latestTurn ? ' · ' + latestTurn.retrieval.memories.length : '' }}</button>
     </div>
-
-    <!-- Left Column: Sessions -->
     <section class="sessions-col" :class="{ 'mobile-pane-active': mobilePane === 'sessions' }">
       <div class="col-header">
-        <span class="panel-title">{{ tx('会话列表', 'Sessions') }}</span>
-        <button class="btn btn-primary btn-sm" @click="createNewConversation">
-          <Plus :size="13" /> {{ tx('新建', 'New') }}
-        </button>
+        <h2 class="panel-title">{{ tx('会话','Sessions') }}</h2>
+        <button class="btn btn-sm btn-ghost" @click="newChat" :disabled="busy"><Plus :size="16" /> {{ tx('新建','New') }}</button>
       </div>
+      <label class="session-search">
+        <Search :size="15" />
+        <input type="search" v-model="sessionSearch" :aria-label="tx('搜索会话','Search sessions')" :placeholder="tx('搜索会话','Search sessions')">
+      </label>
       <div class="session-list">
-        <div
-          v-for="c in conversations"
-          :key="c.id"
-          class="session-item-wrap"
-          :class="{ active: c.id === activeSessionId }"
-        >
-          <button
-            type="button"
-            class="session-row"
-            @click="selectConversation(c.id)"
-          >
-            <div class="session-title">{{ c.title }}</div>
-            <div class="mono session-meta">{{ new Date(c.updatedAt).toLocaleDateString(locale === 'en' ? 'en-US' : 'zh-CN') }}</div>
+        <div v-for="c in filtered" :key="c.id" class="session-item-wrap" :class="{ active:c.id === activeSessionId }">
+          <button class="session-row" :title="c.title" :disabled="busy" :aria-current="c.id === activeSessionId || undefined" @click="selectConversation(c.id)">
+            <span class="session-title">{{ c.title }}</span>
+            <time class="session-meta">{{ new Date(c.updatedAt).toLocaleDateString(locale === 'en' ? 'en-US' : 'zh-CN', { month:'short', day:'numeric' }) }}</time>
           </button>
-          <button
-            type="button"
-            class="session-del-btn"
-            :title="tx('删除该会话', 'Delete session')"
-            @click.stop="handleDeleteConversation(c)"
-          >
-            <Trash2 :size="13" />
-          </button>
+          <button class="btn btn-ghost btn-sm session-del-btn" :aria-label="tx('删除会话：','Delete chat: ') + c.title" :disabled="busy" @click="handleDeleteConversation(c)"><Trash2 :size="14"/></button>
         </div>
-        <div v-if="conversations.length === 0" class="empty-hint">
-          {{ tx('点击「新建」开启一段带长期记忆的对话。', 'Click "New" to start a memory-backed conversation.') }}
-        </div>
+        <div v-if="!loading && !filtered.length" class="empty-state">{{ sessionSearch ? tx('没有匹配的会话','No results') : tx('对话会保存在这里。','Your chats will appear here.') }}</div>
       </div>
+      <div v-if="errorMsg && mobilePane === 'sessions'" class="alert-banner alert-warn">{{ errorMsg }}</div>
     </section>
-
-    <!-- Center Column: Stream & Composer -->
     <section class="chat-col" :class="{ 'mobile-pane-active': mobilePane === 'chat' }">
-      <div class="col-header chat-col-header">
-        <div class="chat-header-title">
-          <span class="panel-title" style="white-space: nowrap">{{ tx('对话流', 'Conversation') }}</span>
-          <span v-if="props.activeModel" class="chip chip-stmt model-chip">
-            {{ props.activeModel.provider }} / {{ props.activeModel.model }}
-          </span>
+      <div v-if="current" class="chat-heading">{{ current.title }}</div>
+      <div ref="messagesContainer" class="messages-scroll" role="log" :aria-busy="loading">
+        <div v-if="loading && !episodes.length" class="empty-state">{{ tx('正在读取会话…','Loading chats…') }}</div>
+        <div v-else-if="!episodes.length" class="empty-chat">
+          <Mark/>
+          <h2>{{ tx('今天想聊些什么？','What’s on your mind?') }}</h2>
+          <p>{{ tx('换个模型，也能接着聊。','Your memories travel across models.') }}</p>
+          <div class="suggestions">
+            <button v-for="q in suggestions" :key="q" class="btn btn-sm" @click="messageInput = q; draftField?.focus()">{{ q }}</button>
+          </div>
         </div>
-        <label class="budget-control mono">
-          <span>Budget:</span>
-          <input
-            v-model.number="maxMemoryTokens"
-            type="number"
-            min="200"
-            max="4000"
-            step="100"
-            class="input"
-            style="width: 68px; padding: 3px 6px; font-size: 11.5px"
-          />
-          <span>tok</span>
-        </label>
-      </div>
-
-      <div ref="messagesContainer" class="messages-scroll">
-        <div v-if="episodes.length === 0" class="empty-chat">
-          <p style="font-weight: 600; margin: 0 0 6px">跨会话、跨模型的个人长期记忆工作台</p>
-          <p style="margin: 0; color: var(--ink-secondary); max-width: 480px">
-            试试告诉 AI 你的偏好、项目或长期目标，然后新建一个会话并在顶部切换不同模型（如 Gemini ↔ OpenAI），右侧检索面板会实时展示记忆提取、打分与 Token 预算分配。
-          </p>
-        </div>
-
-        <article
-          v-for="ep in episodes"
-          :key="ep.id"
-          class="msg-row"
-          :class="ep.role === 'user' ? 'msg-user' : 'msg-assistant'"
-        >
-          <div class="msg-meta mono">
-            <span>{{ ep.role === 'user' ? 'OWNER' : `ASSISTANT · ${ep.provider ?? 'mock'}/${ep.modelId ?? ''}` }}</span>
-            <span>{{ formatTime(ep.createdAt) }}</span>
+        <article v-for="ep in episodes" :key="ep.id" class="msg-row" :class="ep.role === 'user' ? 'msg-user' : 'msg-assistant'">
+          <div class="msg-meta">
+            <template v-if="ep.role === 'user'">{{ tx('你', 'You') }}</template>
+            <template v-else><Mark/><b>{{ ep.provider ?? tx('助手','Assistant') }}</b><span>{{ ep.modelId }}</span></template>
+            <time>{{ formatTime(ep.createdAt) }}</time>
           </div>
           <div v-if="ep.role === 'user'" class="msg-body">{{ ep.content }}</div>
           <div v-else class="msg-body md-body" v-html="renderSafeMarkdown(ep.content)" />
         </article>
       </div>
-
-      <div v-if="errorMsg" class="alert-banner alert-warn" style="margin: 0 14px 8px">
-        {{ errorMsg }}
+      <div v-if="errorMsg" role="alert" class="alert-banner alert-warn">{{ errorMsg }}
+        <button v-if="!conversations.length" class="text-button" @click="loadConversations">{{ tx('刷新','Reload') }}</button>
       </div>
-
       <form class="composer" @submit.prevent="handleSend">
-        <textarea
-          v-model="messageInput"
-          class="textarea"
-          rows="2"
-          :placeholder="tx('输入消息…（按 Enter 发送，Shift+Enter 换行）', 'Message your memory-backed AI… (Enter to send, Shift+Enter for newline)')"
-          @keydown.enter.exact.prevent="handleSend"
-        />
-        <button type="submit" class="btn btn-primary" :disabled="sending || !messageInput.trim()">
-          <Send :size="14" /> {{ sending ? tx('思考与检索中…', 'Retrieving…') : tx('发送', 'Send') }}
-        </button>
+        <textarea ref="draftField" v-model="messageInput" class="textarea" rows="2" :placeholder="tx('写下你想聊的事…','Write a message…')"
+          :aria-label="tx('消息','Message')" @keydown.enter.exact="onEnter" />
+        <div class="row between">
+          <label class="budget-control">
+            <span>{{ tx('记忆预算','Budget') }}</span>
+            <input v-model.number="maxMemoryTokens" :disabled="sending" type="number" min="200" max="4000" step="any" required />
+            <span>tokens</span>
+          </label>
+          <button type="submit" class="btn btn-primary" :disabled="busy || !messageInput.trim()" :aria-label="tx('发送','Send')" :title="tx('Enter 发送，Shift + Enter 换行','Enter to send, Shift + Enter for a new line')">
+            <LoaderCircle v-if="sending" class="spin" :size="18"/><ArrowUp v-else :size="19"/>
+          </button>
+        </div>
       </form>
+      <div class="composer-note" role="status">
+        <span v-if="sending">{{ tx('正在检索与回复…','Retrieving memories…') }}</span>
+        <template v-else>
+          <span v-if="props.activeModel">{{ props.activeModel.model }}</span><span>{{ tx('Shift + Enter 换行','Shift + Enter for a new line') }}</span>
+        </template>
+      </div>
     </section>
-
-    <!-- Right Column: Live Retrieval & Extraction Inspector -->
     <section class="inspector-col" :class="{ 'mobile-pane-active': mobilePane === 'inspector' }">
       <div class="col-header">
-        <span class="panel-title">{{ tx('实时记忆检索与提取检查器', 'Live Retrieval & Extraction Inspector') }}</span>
-        <span v-if="latestTurn" class="chip chip-neutral mono">
-          {{ latestTurn.retrieval.trace.localLatencyMs }}ms
-        </span>
+        <h2 class="panel-title"><ScanSearch :size="17"/> {{ tx('本轮记忆','Memory inspector') }}</h2>
+        <span v-if="latestTurn" class="chip chip-neutral mono">{{ latestTurn.retrieval.trace.localLatencyMs }} ms</span>
       </div>
-
       <div class="inspector-scroll">
-        <div v-if="!latestTurn" class="empty-hint">
-          {{ tx('发送一条消息后，此处实时显示动态检索命中的记忆、混合打分明细、Token 预算及本轮新提取/更新的长期记忆。', 'Send a message to inspect hybrid retrieval scores, matched graph entities, token budget, and newly extracted memories in real time.') }}
+        <div v-if="!latestTurn" class="empty-state">
+          <svg viewBox="0 0 138 88" width="138" aria-hidden="true">
+            <g stroke="currentColor" fill="none" stroke-width=".9">
+              <ellipse v-for="i in 9" :key="i" :cx="48+i*4" cy="44" rx="45" ry="23" :transform="'rotate('+(i*10-50)+' 68 44)'" :opacity=".35+i*.05" />
+            </g>
+            <circle cx="68" cy="44" r="4" fill="var(--copper)" />
+          </svg>
+          <b>{{ tx('记忆从哪里来？','What shaped the reply?') }}</b>
+          <p>{{ tx('发送消息后，在这里查看引用的旧记忆与新提取的内容。','Send a message to see recalled memories and newly extracted details.') }}</p>
         </div>
-
         <template v-else>
           <!-- Telemetry summary -->
           <div class="mini-stats mono">
             <div>
-              <span class="k">INJECTED</span>
+              <span class="k">{{ tx('引用','Recalled') }}</span>
               <span class="v">{{ latestTurn.retrieval.memories.length }}</span>
             </div>
             <div>
-              <span class="k">MEM TOKENS</span>
-              <span class="v">{{ latestTurn.retrieval.trace.tokensUsed }}/{{ maxMemoryTokens }}</span>
+              <span class="k">{{ tx('记忆用量','Tokens') }}</span>
+              <span class="v">{{ latestTurn.retrieval.trace.tokensUsed }}/{{ turnBudget }}</span>
             </div>
             <div>
-              <span class="k">COST USD</span>
+              <span class="k">{{ tx('费用','Cost') }}</span>
               <span class="v">${{ latestTurn.costUsd.toFixed(5) }}</span>
             </div>
             <div>
-              <span class="k">VECTOR</span>
+              <span class="k">{{ tx('向量检索','Vector') }}</span>
               <span class="v">{{ latestTurn.retrieval.trace.vectorBackend }}</span>
             </div>
           </div>
@@ -367,9 +375,9 @@ onMounted(loadConversations);
           >
             <ShieldAlert :size="15" style="flex-shrink: 0; margin-top: 2px" />
             <div>
-              <strong>已拦截疑似记忆投毒 / Prompt Injection</strong>
+              <strong>{{ tx('已拦截疑似记忆投毒','Blocked potential prompt injection') }}</strong>
               <div class="mono" style="font-size: 11px; margin-top: 2px">
-                规则: {{ latestTurn.extraction.blockedPoisoning.map((b) => b.reasons.join(', ')).join('; ') }}
+                {{ tx('规则','Rules') }}: {{ latestTurn.extraction.blockedPoisoning.map((b) => b.reasons.join(', ')).join('; ') }}
               </div>
             </div>
           </div>
@@ -380,7 +388,8 @@ onMounted(loadConversations);
               <Sparkles :size="13" /> {{ tx(`本轮提取 (${latestTurn.extraction.created.length} 新增 · ${latestTurn.extraction.updated.length} 更新)`, `Extracted (${latestTurn.extraction.created.length} new · ${latestTurn.extraction.updated.length} updated)`) }}
             </div>
             <div v-if="latestTurn.extraction.mode" class="muted-line">
-              {{ latestTurn.extraction.mode === 'model'
+              {{ latestTurn.extraction.mode === 'skipped'
+                ? tx('已跳过提取','Extraction skipped') : latestTurn.extraction.mode === 'model'
                 ? tx('模型辅助提取', 'Model-assisted extraction')
                 : latestTurn.extraction.mode === 'fallback'
                   ? tx('模型不可用，已回退到规则', 'Model unavailable, used rules')
@@ -398,9 +407,9 @@ onMounted(loadConversations);
               class="trace-item"
             >
               <div class="trace-top">
-                <span class="chip chip-stmt">{{ m.category }}</span>
+                <span class="chip chip-stmt">{{ category(m.category) }}</span>
                 <span class="chip" :class="m.reviewStatus === 'pending_confirmation' ? 'chip-warn' : 'chip-fact'">
-                  v{{ m.version }} · {{ m.epistemicType }}
+                  v{{ m.version }} · {{ statusLabel(m.epistemicType) }}
                 </span>
               </div>
               <div class="trace-content">{{ m.content }}</div>
@@ -444,7 +453,7 @@ onMounted(loadConversations);
                 :key="m.id"
               >
                 <div class="trace-top">
-                  <span class="chip chip-neutral">{{ m.category }}</span>
+                  <span class="chip chip-neutral">{{ category(m.category) }}</span>
                   <span class="mono" style="font-size: 11px; color: var(--accent)">
                     score {{ (cand?.scores.total ?? 0).toFixed(3) }}
                   </span>
@@ -481,424 +490,96 @@ onMounted(loadConversations);
   </div>
 </template>
 
+
 <style scoped>
-.workbench {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 310px;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
+.workbench { display:grid; grid-template-columns:clamp(195px,16vw,270px) minmax(0,1fr) clamp(258px,21vw,360px); flex:1; min-height:0; background:var(--bg-surface) }
+.sessions-col,.chat-col,.inspector-col { display:flex; flex-direction:column; min-height:0; min-width:0 }
+.sessions-col { border-right:1px solid var(--border-subtle); padding:0 12px }
+.inspector-col { border-left:1px solid var(--border-subtle); background:var(--bg-canvas) }
+.col-header { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; min-height:63px; padding:12px 7px }
+.inspector-col .col-header { padding:12px 19px }
+.session-search { display:flex; align-items:center; gap:8px; background:var(--bg-recessed); padding:8px 10px; border-radius:9px; color:var(--ink-muted); margin-bottom:12px }
+.session-search:focus-within { box-shadow:0 0 0 2px var(--accent) }
+.session-search input { flex:1; background:none; border:0; outline:none; color:var(--ink-primary); padding:0; font-size:13px }
+.session-list,.inspector-scroll,.messages-scroll { flex:1; min-height:0; overflow-y:auto; overflow-wrap:anywhere }
+.session-item-wrap { display:flex; align-items:center; border-radius:10px; margin:2px 0 5px; padding-right:4px }
+.session-item-wrap:hover { background:var(--bg-hover) }
+.session-item-wrap.active { background:var(--accent-soft); color:var(--accent) }
+.session-row { border:0; background:none; flex:1; padding:10px 8px 10px 12px; text-align:left; display:grid; gap:4px }
+.session-title { font-size:14px; font-weight:550; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.session-meta { font-size:12px; color:var(--ink-secondary) }
+.session-del-btn { min-width:31px; padding:4px; color:var(--ink-muted) }
+.session-del-btn:hover:not(:disabled) { background:var(--warn-bg); color:var(--warn-fg) }
+@media (hover:hover) {
+  .session-item-wrap:not(:hover,:focus-within) .session-del-btn { opacity:0 }
 }
-
-.sessions-col,
-.chat-col,
-.inspector-col {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
+.chat-col { --side:max(24px,calc((100% - 720px) / 2)) }
+.chat-heading { font-size:15px; font-weight:580; padding:19px var(--side) 10px; flex:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.messages-scroll { display:flex; flex-direction:column; gap:28px; padding:20px var(--side) 32px }
+.messages-scroll > * { flex:none }
+.empty-chat { margin:auto; text-align:center; padding:20px 0 }
+.empty-chat .pme-mark { width:52px; height:52px; margin:auto }
+.empty-chat h2 { margin:17px 0 8px; font:500 clamp(25px,2.25vw,34px)/1.35 var(--font-serif); letter-spacing:-.025em }
+.empty-chat p { color:var(--ink-muted) }
+.suggestions { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin-top:24px }
+.suggestions .btn { font-weight:450; border-radius:22px; color:var(--ink-secondary); border-color:var(--border-subtle); padding:8px 13px }
+.msg-row { min-width:0; max-width:100% }
+.msg-user { align-self:flex-end; max-width:90% }
+.msg-user .msg-body { padding:11px 16px; background:var(--accent-soft); border-radius:17px 17px 4px 17px }
+.msg-user .msg-meta { justify-content:flex-end }
+.msg-meta { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:12px; color:var(--ink-muted); margin:0 1px 8px }
+.msg-meta b { font-size:14px; color:var(--ink-primary); font-weight:600; text-transform:capitalize }
+.msg-meta .pme-mark { width:23px; height:23px }
+.msg-meta time { font-variant-numeric:tabular-nums; white-space:nowrap }
+.msg-body { white-space:pre-wrap; font-size:15px; line-height:1.85; overflow-wrap:anywhere }
+.md-body { white-space:normal }
+.md-body :deep(.md-gap) { height:.65em }
+.md-body :deep(.md-heading) { font-weight:600; font-size:1.12em; margin:.55em 0 .2em }
+.md-body :deep(.md-list) { margin:.4em 0; padding-left:1.5em }
+.md-body :deep(.md-inline-code) { padding:2px 5px; border-radius:5px; background:var(--bg-recessed); font-size:13px }
+.md-body :deep(.md-pre) { padding:14px; margin:10px 0; border-radius:10px; background:var(--bg-recessed); font-size:13px; line-height:1.6; white-space:pre; overflow-x:auto }
+.composer { margin:10px var(--side) 0; padding:13px 14px 11px; border:1px solid var(--border-strong); border-radius:18px; box-shadow:var(--shadow-card) }
+.composer:focus-within { border-color:var(--accent) }
+.composer .textarea { display:block; min-height:52px; max-height:25dvh; padding:0 2px; margin-bottom:5px; resize:none; font:15px/1.65 var(--font-sans); outline:none; border:0; box-shadow:none; field-sizing:content }
+.composer button { padding:0; border-radius:50%; min-height:38px; width:38px }
+.composer-note { display:flex; align-items:center; justify-content:center; gap:12px; margin:10px var(--side) max(14px,env(safe-area-inset-bottom)); font-size:11.5px; color:var(--ink-muted) }
+.composer-note > span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.budget-control { display:flex; align-items:center; gap:5px; font-size:12px; color:var(--ink-muted) }
+.budget-control input { width:68px; min-height:30px; padding:2px 4px; text-align:center; border-radius:6px; font:13px var(--font-mono); background:var(--bg-recessed); border:0; color:var(--ink-primary) }
+.spin { animation:spin .9s linear infinite }
+@keyframes spin { to { transform:rotate(360deg) } }
+.inspector-scroll { padding:0 19px 20px }
+.inspector-scroll .empty-state { margin-top:clamp(20px,7vh,68px); padding:18px 3px; max-width:280px; margin-inline:auto }
+.inspector-scroll .empty-state svg { margin-bottom:9px }
+.mini-stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 10px; font-family:var(--font-sans); padding:0 0 18px; border-bottom:1px solid var(--border-subtle) }
+.mini-stats > div { display:grid; gap:2px }
+.k,.muted-line { color:var(--ink-muted); font-size:12px }
+.v { font-size:14px; font-weight:550; font-variant-numeric:tabular-nums }
+.inspector-section { margin:20px 0 }
+.section-head,.trace-top { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:13px; font-weight:600; margin-bottom:8px }
+.trace-top { justify-content:space-between }
+.trace-item { background:var(--bg-surface); border:1px solid var(--border-subtle); padding:12px; border-radius:10px; margin-top:9px }
+.trace-content { font-size:13px }
+.mobile-pane-tabs { display:none }
+@media (max-width:1140px) {
+  .workbench { display:flex; flex-direction:column }
+  .mobile-pane-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); border-bottom:1px solid var(--border-subtle); padding-inline:12px; gap:8px }
+  .mobile-tab-btn { padding:11px 2px; border:0; color:var(--ink-muted); border-bottom:2px solid transparent; background:none; font-size:13px }
+  .mobile-tab-btn[aria-pressed=true] { border-color:var(--accent); color:var(--accent); font-weight:600 }
+  .workbench section { display:none; border:0 }
+  .workbench .mobile-pane-active { display:flex; flex:1 }
+  .chat-col { --side:max(15px,calc((100% - 720px)/2)) }
+  .chat-heading { font-size:14px; padding-top:13px }
+  .composer-note { margin-bottom:max(9px,env(safe-area-inset-bottom)) }
+  .msg-user { max-width:95% }
 }
-
-.sessions-col {
-  border-right: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+@media (pointer:coarse) {
+  .composer .textarea,.session-search input,.budget-control input { font-size:16px }
+  .composer button { min-height:42px; width:42px }
 }
-
-.inspector-col {
-  border-left: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-}
-
-.col-header {
-  min-height: 44px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 8px;
-  flex-shrink: 0;
-  min-width: 0;
-}
-
-.chat-header-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-  flex-wrap: wrap;
-}
-
-.model-chip {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-list,
-.inspector-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px;
-}
-
-.session-item-wrap {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  margin-bottom: 4px;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-
-.session-item-wrap:hover {
-  background: var(--bg-hover);
-}
-
-.session-item-wrap.active {
-  background: var(--accent-soft);
-  border-color: var(--border-subtle);
-}
-
-.session-row {
-  flex: 1;
-  min-width: 0;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  color: var(--ink-primary);
-  padding: 8px 6px 8px 10px;
-  cursor: pointer;
-  font-family: inherit;
-}
-
-.session-del-btn {
-  flex-shrink: 0;
-  border: 0;
-  background: transparent;
-  color: var(--ink-muted);
-  padding: 6px 8px;
-  margin-right: 2px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  opacity: 0.45;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
-}
-
-.session-item-wrap:hover .session-del-btn,
-.session-item-wrap.active .session-del-btn {
-  opacity: 0.85;
-}
-
-.session-del-btn:hover {
-  opacity: 1;
-  color: var(--warn-fg);
-  background: var(--warn-bg);
-}
-
-.session-title {
-  font-size: 12.5px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-meta {
-  font-size: 10.5px;
-  color: var(--ink-muted);
-}
-
-.messages-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.empty-chat {
-  margin: auto;
-  text-align: center;
-  padding: 24px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-md);
-}
-
-.msg-row {
-  padding: 11px 14px;
-  border-radius: 12px 12px 12px 4px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
-  max-width: 86%;
-  animation: msgFadeIn 0.18s ease-out both;
-}
-
-.msg-user {
-  align-self: flex-end;
-  border-radius: 12px 12px 4px 12px;
-  background: var(--accent-soft);
-  border-color: rgba(34, 84, 214, 0.18);
-}
-
-.msg-assistant {
-  align-self: flex-start;
-  border-left: 2.5px solid var(--accent);
-}
-
-@keyframes msgFadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.msg-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  font-size: 10.5px;
-  color: var(--ink-muted);
-  margin-bottom: 5px;
-}
-
-.msg-body {
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-}
-
-.md-body {
-  white-space: normal;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  max-width: 100%;
-}
-
-.md-body :deep(.md-line) {
-  margin: 2px 0;
-}
-
-.md-body :deep(.md-gap) {
-  height: 8px;
-}
-
-.md-body :deep(.md-heading) {
-  font-weight: 600;
-  margin: 6px 0 3px;
-}
-
-.md-body :deep(.md-list) {
-  margin: 4px 0 6px;
-  padding-left: 18px;
-}
-
-.md-body :deep(.md-list li) {
-  margin: 2px 0;
-}
-
-.md-body :deep(.md-inline-code) {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  padding: 1px 4px;
-  border-radius: 3px;
-  background: var(--bg-recessed);
-  border: 1px solid var(--border-subtle);
-}
-
-.md-body :deep(.md-pre) {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  padding: 9px 11px;
-  margin: 6px 0;
-  border-radius: var(--radius-sm);
-  background: var(--bg-recessed);
-  border: 1px solid var(--border-subtle);
-  overflow-x: auto;
-  white-space: pre;
-}
-
-.composer {
-  padding: 10px 14px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  display: flex;
-  gap: 8px;
-  align-items: flex-end;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.composer .textarea {
-  flex: 1;
-  min-width: 0;
-}
-
-.composer button {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.budget-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--ink-secondary);
-}
-
-.mini-stats {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-
-.mini-stats > div {
-  background: var(--bg-recessed);
-  padding: 7px 9px;
-  border-radius: var(--radius-sm);
-  display: flex;
-  flex-direction: column;
-}
-
-.mini-stats .k {
-  font-size: 10px;
-  color: var(--ink-muted);
-}
-
-.mini-stats .v {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.inspector-section {
-  margin-bottom: 14px;
-}
-
-.section-head {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-  margin-bottom: 6px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.trace-item {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  padding: 8px 9px;
-  margin-bottom: 6px;
-  background: var(--bg-canvas);
-}
-
-.trace-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.trace-content {
-  font-size: 12.5px;
-}
-
-.empty-hint,
-.muted-line {
-  font-size: 12px;
-  color: var(--ink-muted);
-  padding: 10px 4px;
-}
-
-.mobile-pane-tabs {
-  display: none;
-}
-
-@media (max-width: 1120px) {
-  .workbench {
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
-  .mobile-pane-tabs {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    flex-shrink: 0;
-  }
-
-  .mobile-tab-btn {
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-canvas);
-    color: var(--ink-secondary);
-    border-radius: var(--radius-sm);
-    padding: 6px 8px;
-    font-size: 12px;
-    font-weight: 500;
-    font-family: inherit;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .mobile-tab-btn.active {
-    background: var(--accent-soft);
-    color: var(--ink-primary);
-    border-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .sessions-col,
-  .chat-col,
-  .inspector-col {
-    display: none;
-    border: 0;
-    flex: 1;
-    min-height: 0;
-    max-height: none;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .sessions-col.mobile-pane-active,
-  .chat-col.mobile-pane-active,
-  .inspector-col.mobile-pane-active {
-    display: flex;
-  }
-
-  .messages-scroll {
-    padding: 12px;
-  }
-
-  .msg-row {
-    max-width: 100%;
-    min-width: 0;
-  }
-
-  .composer {
-    padding: 8px 10px;
-  }
+@media (max-height:520px) {
+  .composer-note,.chat-heading { display:none }
+  .composer { padding:8px; margin-block:5px }
+  .composer .textarea { min-height:30px; height:30px }
 }
 </style>

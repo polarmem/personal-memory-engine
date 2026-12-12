@@ -3,15 +3,15 @@ import { ref } from 'vue';
 export type Locale = 'zh' | 'en';
 
 function detectInitialLocale(): Locale {
-  if (typeof window !== 'undefined') {
+  try {
     const param = new URLSearchParams(window.location.search).get('lang');
     if (param === 'en' || param === 'zh') {
-      localStorage.setItem('pme_locale', param);
+      try { localStorage.setItem('pme_locale', param); } catch { /* private browsing */ }
       return param;
     }
     const saved = localStorage.getItem('pme_locale');
     if (saved === 'en' || saved === 'zh') return saved;
-  }
+  } catch { /* no storage */ }
   return 'zh';
 }
 
@@ -19,9 +19,7 @@ export const locale = ref<Locale>(detectInitialLocale());
 
 export function setLocale(next: Locale): void {
   locale.value = next;
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('pme_locale', next);
-  }
+  try { localStorage.setItem('pme_locale', next); } catch { /* session only */ }
 }
 
 export function toggleLocale(): void {

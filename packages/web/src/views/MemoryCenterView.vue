@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { Check, History, Plus, Quote, Trash2, X } from 'lucide-vue-next';
+import { nextTick, onMounted, ref } from 'vue';
+import { Check, History, Plus, Quote, Trash2, X, Search, BookOpen, Fingerprint } from 'lucide-vue-next';
 import type {
   Episode,
   MemoryCategory,
@@ -15,16 +15,17 @@ const { locale, tx } = useI18n();
 
 const emit = defineEmits<{ (e: 'telemetry-changed'): void }>();
 
-const CATEGORIES: MemoryCategory[] = [
-  'preference',
-  'personality_pattern',
-  'skill_knowledge',
-  'long_term_goal',
-  'relationship',
-  'life_experience',
-  'project',
-  'explicit_fact',
-];
+import { category, categories, statusLabel } from '../utils/labels';
+const detail = ref<HTMLElement>();
+const detailLoading = ref(false);
+const actions = ref(false);
+let lookup = 0;
+let detailLookup = 0;
+const labelGroups = {
+  status: ['active', 'superseded', 'outdated'],
+  provenance: ['objective_fact', 'user_statement', 'model_inference'],
+  review: ['pending_confirmation', 'confirmed', 'unreviewed', 'rejected'],
+};
 
 const memories = ref<MemoryRecord[]>([]);
 const filterStatus = ref('active');
@@ -52,6 +53,7 @@ const newSingleValued = ref(false);
 const newImportance = ref(0.75);
 
 async function loadMemories() {
+  const seq = ++lookup;
   loading.value = true;
   errorMsg.value = '';
   try {
@@ -62,26 +64,53 @@ async function loadMemories() {
       reviewStatus: filterReview.value || undefined,
       q: searchText.value.trim() || undefined,
     });
-    memories.value = res.memories;
+    if (seq === lookup) memories.value = res.memories;
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '加载记忆失败';
+    if (seq === lookup) errorMsg.value = err instanceof ApiError ? err.message : tx('加载记忆失败','Could not load memories');
   } finally {
-    loading.value = false;
+    if (seq === lookup) loading.value = false;
   }
 }
 
+function closeDetail() {
+  detailLookup++;
+  selected.value = null;
+  versions.value = [];
+  evidence.value = [];
+  detailLoading.value = false;
+}
+
 async function inspectMemory(m: MemoryRecord) {
+  const seq = ++detailLookup;
+  errorMsg.value = '';
+  detailLoading.value = true;
   selected.value = m;
-  editContent.value = m.content;
-  editImportance.value = m.importance;
+  versions.value = [];
+  evidence.value = [];
   try {
-    const detail = await api.getMemoryDetail(m.id);
-    selected.value = detail.memory;
-    versions.value = detail.versions;
-    evidence.value = detail.evidence;
+    await nextTick();
+    if (window.matchMedia('(max-width: 1050px)').matches) detail.value?.scrollIntoView({ block: 'start' });
+    const data = await api.getMemoryDetail(m.id);
+    if (seq !== detailLookup) return;
+    selected.value = data.memory;
+    editContent.value = data.memory.content;
+    editImportance.value = data.memory.importance;
+    versions.value = data.versions;
+    evidence.value = data.evidence;
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '读取记忆详情失败';
+    if (seq !== detailLookup) return;
+    closeDetail();
+    errorMsg.value = err instanceof ApiError ? err.message : tx('读取记忆详情失败','Could not load details.');
+  } finally {
+    if (seq === detailLookup) detailLoading.value = false;
   }
+}
+
+async function protect(fn: () => Promise<void>) {
+  if (actions.value || reviewingId.value) return;
+  actions.value = true;
+  notice.value = '';
+  try { await fn(); } finally { actions.value = false; }
 }
 
 async function handleCreate() {
@@ -97,12 +126,12 @@ async function handleCreate() {
     showCreate.value = false;
     newContent.value = '';
     newCanonicalKey.value = '';
-    notice.value = `已创建记忆 ${res.memory.id}`;
+    notice.value = tx('已创建记忆','Memory created');
     await loadMemories();
     await inspectMemory(res.memory);
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '创建失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('创建失败','Could not create memory');
   }
 }
 
@@ -115,12 +144,12 @@ async function handleSaveEdit() {
       content: editContent.value.trim(),
       importance: editImportance.value,
     });
-    notice.value = `已更新至版本 v${res.memory.version}（历史版本已完整保留）`;
+    notice.value = tx('已保存新版本 v', 'Saved version ') + res.memory.version;
     await loadMemories();
     await inspectMemory(res.memory);
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '更新失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('更新失败','Update failed');
   }
 }
 
@@ -132,17 +161,14 @@ async function quickReview(m: MemoryRecord, action: 'confirm' | 'reject') {
   errorMsg.value = '';
   try {
     const res = await api.confirmMemory(m.id, m.version, action);
-    notice.value =
-      action === 'confirm'
-        ? `已确认记忆（v${res.memory.version}）`
-        : '已拒绝该候选，将不再注入模型上下文';
+    notice.value = action === 'confirm' ? tx('已确认','Confirmed') : tx('已拒绝，不再用于对话。','Rejected. Excluded from future chats.');
     await loadMemories();
     if (selected.value?.id === m.id) {
       await inspectMemory(res.memory);
     }
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '操作失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('操作失败','Review failed');
   } finally {
     reviewingId.value = null;
   }
@@ -154,18 +180,18 @@ async function handleReview(action: 'confirm' | 'reject') {
 }
 
 async function handleDelete() {
-  if (!selected.value) return;
+  if (!selected.value || !window.confirm(tx('确认删除这条记忆？此操作无法撤销。','Delete this memory? This cannot be undone.'))) return;
   try {
     const id = selected.value.id;
     await api.deleteMemory(id, selected.value.version, suppressReextraction.value);
     selected.value = null;
     versions.value = [];
     evidence.value = [];
-    notice.value = `记忆 ${id} 已级联删除（已同步清理 FTS5 与向量索引）`;
+    notice.value = tx('已删除记忆。','Memory deleted.');
     await loadMemories();
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '删除失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('删除失败','Delete failed');
   }
 }
 
@@ -180,307 +206,163 @@ onMounted(loadMemories);
 
 <template>
   <div class="page-pad">
-    <!-- Filter Bar -->
-    <div class="panel" style="margin-bottom: 14px">
-      <div class="panel-body filter-row">
-        <input
-          v-model="searchText"
-          class="input"
-          style="max-width: 240px"
-          :placeholder="tx('关键词过滤…', 'Filter by keyword…')"
-          @keyup.enter="loadMemories"
-        />
-        <select v-model="filterStatus" class="select" style="width: 120px" @change="loadMemories">
-          <option value="active">Active</option>
-          <option value="superseded">Superseded</option>
-          <option value="outdated">Outdated</option>
-          <option value="">{{ tx('全部状态', 'All statuses') }}</option>
-        </select>
-        <select v-model="filterCategory" class="select" style="width: 155px" @change="loadMemories">
-          <option value="">{{ tx('全部分类', 'All categories') }}</option>
-          <option v-for="c in CATEGORIES" :key="c" :value="c">{{ c }}</option>
-        </select>
-        <select v-model="filterEpistemic" class="select" style="width: 155px" @change="loadMemories">
-          <option value="">{{ tx('全部来源', 'All provenance') }}</option>
-          <option value="objective_fact">objective_fact</option>
-          <option value="user_statement">user_statement</option>
-          <option value="model_inference">model_inference</option>
-        </select>
-        <select v-model="filterReview" class="select" style="width: 165px" @change="loadMemories">
-          <option value="">{{ tx('全部审核状态', 'All review states') }}</option>
-          <option value="pending_confirmation">pending_confirmation</option>
-          <option value="confirmed">confirmed</option>
-          <option value="unreviewed">unreviewed</option>
-          <option value="rejected">rejected</option>
-        </select>
-        <button class="btn" @click="loadMemories">{{ tx('查询', 'Filter') }}</button>
-        <button class="btn btn-primary" style="margin-left: auto" @click="showCreate = !showCreate">
-          <Plus :size="14" /> {{ tx('新增记忆', 'New Memory') }}
-        </button>
-      </div>
+    <div class="row between">
+      <form class="toolbar search" @submit.prevent="loadMemories">
+        <input v-model="searchText" type="search" class="input" :aria-label="tx('关键词','Keyword')" :placeholder="tx('搜索记忆…','Search memories…')"/>
+        <button class="btn"><Search :size="16" />{{ tx('搜索','Search') }}</button>
+      </form>
+      <button class="btn btn-primary" :aria-expanded="showCreate" @click="showCreate = !showCreate"><Plus :size="16"/>{{ tx('新增记忆','New memory') }}</button>
     </div>
-
-    <div v-if="notice" class="alert-banner alert-ok" style="margin-bottom: 12px">{{ notice }}</div>
-    <div v-if="errorMsg" class="alert-banner alert-warn" style="margin-bottom: 12px">{{ errorMsg }}</div>
-
-    <!-- Inline Create Panel -->
-    <div v-if="showCreate" class="panel" style="margin-bottom: 14px">
+    <div class="filters">
+      <select v-model="filterStatus" class="select" :aria-label="tx('状态','Status')" @change="loadMemories">
+        <option value="">{{ tx('全部状态','All statuses') }}</option>
+        <option v-for="v in labelGroups.status" :key="v" :value="v">{{ statusLabel(v) }}</option>
+      </select>
+      <select v-model="filterCategory" class="select" :aria-label="tx('分类','Category')" @change="loadMemories">
+        <option value="">{{ tx('全部分类','All categories') }}</option>
+        <option v-for="c in categories" :key="c" :value="c">{{ category(c) }}</option>
+      </select>
+      <select v-model="filterEpistemic" class="select" :aria-label="tx('来源','Provenance')" @change="loadMemories">
+        <option value="">{{ tx('全部来源','All provenance') }}</option>
+        <option v-for="v in labelGroups.provenance" :key="v" :value="v">{{ statusLabel(v) }}</option>
+      </select>
+      <select v-model="filterReview" class="select" :aria-label="tx('审核','Review')" @change="loadMemories">
+        <option value="">{{ tx('所有审核状态','All review states') }}</option>
+        <option v-for="v in labelGroups.review" :key="v" :value="v">{{ statusLabel(v) }}</option>
+      </select>
+    </div>
+    <div v-if="errorMsg" class="alert-banner alert-warn" role="alert">{{ errorMsg }}</div>
+    <div v-if="notice" class="alert-banner alert-ok" role="status">{{ notice }}</div>
+    <section v-if="showCreate" class="panel">
       <div class="panel-header">
-        <span class="panel-title">手动写入记忆</span>
-        <button class="btn btn-ghost btn-sm" @click="showCreate = false"><X :size="14" /></button>
+        <h2 class="panel-title">{{ tx('手动添加','Add a memory') }}</h2>
+        <button class="btn btn-ghost btn-sm" :aria-label="tx('关闭','Close')" @click="showCreate = false"><X :size="17"/></button>
       </div>
-      <div class="panel-body create-grid">
-        <textarea v-model="newContent" class="textarea" placeholder="输入清晰、原子化的个人事实或偏好…" />
-        <div class="create-controls">
-          <select v-model="newCategory" class="select">
-            <option v-for="c in CATEGORIES" :key="c" :value="c">{{ c }}</option>
+      <form class="panel-body create-grid" @submit.prevent="protect(handleCreate)">
+        <textarea v-model="newContent" required class="textarea" :aria-label="tx('新记忆','New memory')" :placeholder="tx('写下一件希望记住的事…','Write something to remember…')"/>
+        <div class="stack">
+          <select v-model="newCategory" class="select" :aria-label="tx('新记忆分类','New category')">
+            <option v-for="c in categories" :key="c" :value="c">{{ category(c) }}</option>
           </select>
-          <input v-model="newCanonicalKey" class="input mono" placeholder="canonical_key (如 preference.drink)" />
-          <label style="display: flex; align-items: center; gap: 6px; font-size: 12px">
-            <input v-model="newSingleValued" type="checkbox" /> 单值槽位（更新时自动替代旧值）
-          </label>
-          <label class="mono" style="font-size: 12px">
-            Importance: {{ newImportance }}
-            <input v-model.number="newImportance" type="range" min="0.1" max="1" step="0.05" style="width: 100%" />
-          </label>
-          <button class="btn btn-primary" :disabled="!newContent.trim()" @click="handleCreate">保存记忆</button>
+          <input v-model="newCanonicalKey" class="input" :aria-label="tx('规范键','Canonical key')" :placeholder="tx('规范键（可选），如 preference.drink','Canonical key (optional)')" />
+          <label class="check"><input v-model="newSingleValued" type="checkbox">{{ tx('单值：新记录覆盖旧值','Replace the previous value') }}</label>
+          <label class="field">{{ tx('重要性','Importance') }} · {{ newImportance }}<input v-model.number="newImportance" type="range" min="0.1" max="1" step="0.05"/></label>
+          <button class="btn btn-primary" :disabled="actions || !newContent.trim()">{{ tx('保存记忆','Save memory') }}</button>
         </div>
-      </div>
-    </div>
-
-    <!-- Master-Detail Layout -->
+      </form>
+    </section>
     <div class="master-detail">
-      <div class="panel" style="overflow-x: auto">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>{{ tx('记忆内容', 'Memory Content') }}</th>
-              <th>{{ tx('分类', 'Category') }}</th>
-              <th>{{ tx('来源 / 审核', 'Provenance / Review') }}</th>
-              <th class="mono">Conf / Imp</th>
-              <th class="mono">Ver</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="m in memories"
-              :key="m.id"
-              style="cursor: pointer"
-              :style="selected?.id === m.id ? 'background: var(--accent-soft)' : ''"
-              @click="inspectMemory(m)"
-            >
-              <td>
-                <div style="font-weight: 500; overflow-wrap: anywhere">{{ m.content || '(deleted)' }}</div>
-                <div v-if="m.canonicalKey" class="mono" style="font-size: 11px; color: var(--ink-muted); word-break: break-all">
-                  key={{ m.canonicalKey }}
-                </div>
-              </td>
-              <td><span class="chip chip-neutral">{{ m.category }}</span></td>
-              <td>
-                <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
-                  <span class="chip" :class="provenanceClass(m.epistemicType)">{{ m.epistemicType }}</span>
-                  <template v-if="m.reviewStatus === 'pending_confirmation'">
-                    <span class="chip chip-warn">{{ tx('待确认', 'Pending') }}</span>
-                    <button
-                      class="btn btn-sm btn-primary"
-                      style="padding: 2px 7px; font-size: 11px"
-                      :disabled="reviewingId === m.id"
-                      @click.stop="quickReview(m, 'confirm')"
-                    >
-                      {{ tx('确认', 'Confirm') }}
-                    </button>
-                    <button
-                      class="btn btn-sm"
-                      style="padding: 2px 7px; font-size: 11px"
-                      :disabled="reviewingId === m.id"
-                      @click.stop="quickReview(m, 'reject')"
-                    >
-                      {{ tx('拒绝', 'Reject') }}
-                    </button>
-                  </template>
-                  <span v-else-if="m.status !== 'active'" class="chip chip-neutral">{{ m.status }}</span>
-                </div>
-              </td>
-              <td class="mono">{{ m.confidence.toFixed(2) }} / {{ m.importance.toFixed(2) }}</td>
-              <td class="mono">v{{ m.version }}</td>
-            </tr>
-            <tr v-if="!loading && memories.length === 0">
-              <td colspan="5" style="text-align: center; color: var(--ink-muted); padding: 24px">
-                暂无符合条件的记忆记录。
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Detail Inspector -->
-      <div class="panel detail-sticky">
+      <div class="panel">
         <div class="panel-header">
-          <span class="panel-title">{{ tx('记忆溯源与版本详情', 'Provenance & Version Detail') }}</span>
-          <span v-if="selected" class="mono" style="font-size: 11px; color: var(--ink-muted)">{{ selected.id }}</span>
+          <h2 class="panel-title"><BookOpen :size="17"/>{{ tx('记忆条目','Entries') }}</h2>
+          <span class="muted">{{ loading ? tx('正在查找…','Searching…') : tx('当前显示 ','Showing ') + memories.length }}</span>
         </div>
-        <div v-if="!selected" class="panel-body" style="color: var(--ink-muted); font-size: 12.5px">
-          {{ tx('点击左侧任意一条记忆，查看原始证据引用、历史版本演变、执行编辑、确认推断或级联删除。', 'Select any memory on the left to inspect raw evidence spans, version history, edit, confirm, or cascade delete.') }}
-        </div>
-        <div v-else class="panel-body" style="display: flex; flex-direction: column; gap: 14px">
-          <div style="display: flex; flex-wrap: wrap; gap: 6px">
-            <span class="chip" :class="provenanceClass(selected.epistemicType)">{{ selected.epistemicType }}</span>
-            <span class="chip" :class="selected.reviewStatus === 'pending_confirmation' ? 'chip-warn' : 'chip-neutral'">
-              review={{ selected.reviewStatus }}
+        <div v-if="!loading && !memories.length && !errorMsg" class="empty-state">{{ tx('没有符合条件的记忆。','No matching memories.') }}</div>
+        <article v-for="m in memories" :key="m.id" class="memory-item" :class="{ active:selected?.id===m.id }">
+          <button class="memory-entry" :disabled="actions" :aria-pressed="selected?.id===m.id" @click="inspectMemory(m)">
+            <span class="row">
+              <span class="domain">{{ category(m.category) }}</span>
+              <span class="chip" :class="provenanceClass(m.epistemicType)">{{ statusLabel(m.epistemicType) }}</span>
+              <span v-if="m.status !== 'active'" class="chip chip-neutral">{{ statusLabel(m.status) }}</span>
+              <span class="version mono">v{{ m.version }}</span>
             </span>
-            <span class="chip chip-neutral">status={{ selected.status }}</span>
-            <span class="chip chip-neutral">v{{ selected.version }}</span>
+            <span class="memory-copy">{{ m.content || tx('（已删除）','(deleted)') }}</span>
+            <span class="row meta">
+              <span>{{ tx('置信度','Confidence') }} {{ m.confidence.toFixed(2) }}</span>
+              <span>{{ tx('重要性','Importance') }} {{ m.importance.toFixed(2) }}</span>
+              <span v-if="m.canonicalKey" class="mono">{{ m.canonicalKey }}</span>
+            </span>
+          </button>
+          <div v-if="m.reviewStatus === 'pending_confirmation'" class="row review-row">
+            <span class="chip chip-infer">{{ tx('待确认','Pending') }}</span>
+            <button class="btn btn-sm btn-primary" :disabled="!!reviewingId || actions" @click="quickReview(m,'confirm')">{{ tx('确认','Confirm') }}</button>
+            <button class="btn btn-sm" :disabled="!!reviewingId || actions" @click="quickReview(m,'reject')">{{ tx('拒绝','Reject') }}</button>
           </div>
-
-          <div v-if="selected.reviewStatus === 'pending_confirmation'" style="display: flex; gap: 8px">
-            <button class="btn btn-primary btn-sm" @click="handleReview('confirm')">
-              <Check :size="13" /> {{ tx('确认该推断', 'Confirm Memory') }}
-            </button>
-            <button class="btn btn-danger btn-sm" @click="handleReview('reject')">
-              <X :size="13" /> {{ tx('拒绝并隔离', 'Reject & Quarantine') }}
-            </button>
+        </article>
+      </div>
+      <section class="panel detail-sticky" ref="detail" :class="{ selected:!!selected }">
+        <div class="panel-header">
+          <h2 class="panel-title"><Fingerprint :size="18"/>{{ tx('记忆溯源','Provenance') }}</h2>
+          <button v-if="selected" class="btn btn-ghost btn-sm" :aria-label="tx('关闭详情','Close details')" @click="closeDetail"><X :size="16" /></button>
+        </div>
+        <div v-if="!selected" class="empty-state">
+          <Quote :size="24" />{{ tx('选择一条记忆，查看原话与版本变化。','Choose an entry to see its evidence and history.') }}
+        </div>
+        <div v-else-if="detailLoading" role="status" class="empty-state">{{ tx('正在读取…','Loading…') }}</div>
+        <div v-else class="panel-body stack">
+          <div class="row">
+            <span class="chip" :class="provenanceClass(selected.epistemicType)">{{ statusLabel(selected.epistemicType) }}</span>
+            <span class="chip chip-neutral">{{ statusLabel(selected.reviewStatus) }}</span>
+            <span class="chip chip-neutral">{{ statusLabel(selected.status) }}</span>
+            <span class="version mono">v{{ selected.version }}</span>
           </div>
-
-          <div v-if="selected.status !== 'deleted'" style="display: flex; flex-direction: column; gap: 8px">
-            <textarea v-model="editContent" class="textarea" rows="3" />
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
-              <label class="mono" style="font-size: 11.5px">
-                Importance: {{ editImportance.toFixed(2) }}
-                <input v-model.number="editImportance" type="range" min="0" max="1" step="0.05" />
+          <p class="muted mono">{{ selected.id }}</p>
+          <div v-if="selected.reviewStatus === 'pending_confirmation'" class="row">
+            <button class="btn btn-primary btn-sm" :disabled="actions || !!reviewingId" @click="handleReview('confirm')"><Check :size="14"/>{{ tx('确认','Confirm') }}</button>
+            <button class="btn btn-danger btn-sm" :disabled="actions || !!reviewingId" @click="handleReview('reject')"><X :size="14"/>{{ tx('拒绝并隔离','Reject & isolate') }}</button>
+          </div>
+          <div v-if="selected.status !== 'deleted'" class="stack">
+            <textarea class="textarea" v-model="editContent" rows="3" :aria-label="tx('修改内容','Edit memory')"/>
+            <div class="row between">
+              <label class="field">{{ tx('重要性','Importance') }} · {{ editImportance.toFixed(2) }}
+                <input v-model.number="editImportance" type="range" min="0" max="1" step="0.05"/>
               </label>
-              <button class="btn btn-primary btn-sm" @click="handleSaveEdit">{{ tx('保存新版本', 'Save New Version') }}</button>
+              <button class="btn btn-primary btn-sm" :disabled="actions || !editContent.trim()" @click="protect(handleSaveEdit)">{{ tx('保存新版本','Save version') }}</button>
             </div>
           </div>
-
-          <!-- Original Evidence -->
-          <div>
-            <div class="sub-head"><Quote :size="13" /> {{ tx('原始证据追溯', 'Raw Evidence Provenance') }} ({{ evidence.length }})</div>
-            <div v-if="evidence.length === 0" class="muted-note">{{ tx('手动写入记忆（无关联对话原文）。', 'Manually created memory (no linked dialogue span).') }}</div>
-            <div v-for="ev in evidence" :key="ev.episodeId + ev.memoryVersion" class="evidence-box">
-              <div class="mono" style="font-size: 11px; color: var(--ink-muted)">
-                v{{ ev.memoryVersion }} · episode={{ ev.episodeId }} · span [{{ ev.charStart }}, {{ ev.charEnd }}]
-              </div>
-              <blockquote class="quote-text">“{{ ev.quote }}”</blockquote>
-            </div>
+          <h3 class="row"><Quote :size="15"/>{{ tx('原话证据','Source excerpts') }} · {{ evidence.length }}</h3>
+          <p v-if="!evidence.length" class="muted">{{ tx('暂无关联原文。','No source excerpts.') }}</p>
+          <blockquote v-for="ev in evidence" :key="ev.episodeId + ev.memoryVersion + ev.charStart" class="evidence-box">
+            {{ ev.quote }}
+            <footer class="muted mono">v{{ ev.memoryVersion }} · {{ ev.episodeId }} · [{{ ev.charStart }}, {{ ev.charEnd }}]</footer>
+          </blockquote>
+          <h3 class="row"><History :size="15"/>{{ tx('版本记录','Version history') }} · {{ versions.length }}</h3>
+          <div class="ver-row" v-for="v in versions" :key="v.version">
+            <span class="chip chip-neutral">v{{ v.version }}</span>
+            <div>{{ v.snapshot.content || tx('已删除','Deleted') }}<p class="muted">{{ new Date(v.createdAt).toLocaleString(locale==='en'?'en-US':'zh-CN') }}</p></div>
           </div>
-
-          <!-- Version History -->
-          <div>
-            <div class="sub-head"><History :size="13" /> {{ tx('历史版本', 'Version History') }} ({{ versions.length }})</div>
-            <div v-for="v in versions" :key="v.version" class="ver-row">
-              <span class="chip chip-neutral">v{{ v.version }}</span>
-              <span style="flex: 1">{{ v.snapshot.content || '(deleted)' }}</span>
-              <span class="mono" style="font-size: 11px; color: var(--ink-muted)">
-                {{ new Date(v.createdAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN') }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Cascade Delete -->
-          <div v-if="selected.status !== 'deleted'" class="danger-zone">
-            <label style="display: flex; align-items: center; gap: 6px; font-size: 12px">
-              <input v-model="suppressReextraction" type="checkbox" /> {{ tx('写入墓碑以阻止从历史对话再次提取（遗忘模式）', 'Write suppression tombstone to prevent re-extraction') }}
-            </label>
-            <button class="btn btn-danger btn-sm" @click="handleDelete">
-              <Trash2 :size="13" /> {{ tx('级联删除该记忆', 'Cascade Delete Memory') }}
-            </button>
+          <div v-if="selected.status!=='deleted'" class="stack danger-zone">
+            <label class="check"><input type="checkbox" v-model="suppressReextraction" />{{ tx('阻止从历史对话再次提取','Prevent re-extraction from history') }}</label>
+            <button class="btn btn-danger btn-sm" :disabled="actions" @click="protect(handleDelete)"><Trash2 :size="14"/>{{ tx('级联删除记忆','Cascade delete memory') }}</button>
           </div>
         </div>
-      </div>
+      </section>
     </div>
   </div>
 </template>
-
 <style scoped>
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
+.search { flex:1; max-width:490px }
+.search .btn { flex:none }
+.filters { display:grid; gap:10px; grid-template-columns:repeat(4,minmax(0,1fr)); max-width:820px }
+.master-detail,.create-grid { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(330px,1fr); gap:18px }
+.master-detail { align-items:start }
+.memory-item:first-of-type { border-radius:0 }
+.memory-item:last-of-type { border-radius:0 0 var(--radius-md) var(--radius-md) }
+.memory-item+.memory-item { border-top:1px solid var(--border-subtle) }
+.memory-item:hover { background:var(--bg-recessed) }
+.memory-item.active { background:var(--accent-soft); box-shadow:inset 3px 0 var(--accent) }
+.memory-entry { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; text-align:left; background:none; border:0; width:100%; padding:18px 20px }
+.memory-entry:focus-visible { outline-offset:-3px }
+.domain { font-size:13px; font-weight:600; color:var(--accent) }
+.version,.meta { color:var(--ink-secondary); font-size:12px; font-variant-numeric:tabular-nums }
+.version { margin-left:auto }
+.meta { gap:3px 14px }
+.memory-copy { font-size:15px; line-height:1.75; white-space:pre-wrap; overflow-wrap:anywhere }
+.review-row { padding:0 20px 16px }
+.detail-sticky { position:sticky; top:16px; max-height:calc(100dvh - 100px); overflow:auto }
+.detail-sticky h3 { font-size:14px; font-weight:600; margin-top:8px }
+.evidence-box { margin:0; padding:14px; background:var(--bg-recessed); border-left:2px solid var(--accent); border-radius:0 8px 8px 0; white-space:pre-wrap }
+.evidence-box footer { margin-top:8px; font-size:12px }
+.ver-row { display:grid; grid-template-columns:auto minmax(0,1fr); gap:10px }
+.danger-zone { border-top:1px solid var(--border-subtle); padding-top:16px; align-items:start }
+@media (max-width:1050px) {
+  .master-detail,.create-grid { grid-template-columns:minmax(0,1fr) }
+  .detail-sticky { display:none; position:static; max-height:initial }
+  .detail-sticky.selected { display:block; grid-row:1; scroll-margin-top:14px }
 }
-
-.create-grid {
-  display: grid;
-  grid-template-columns: 1fr 260px;
-  gap: 12px;
-}
-
-.create-controls {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.master-detail {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-.detail-sticky {
-  position: sticky;
-  top: 16px;
-  max-height: calc(100vh - 88px);
-  overflow-y: auto;
-}
-
-.sub-head {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-  margin-bottom: 6px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.evidence-box {
-  background: var(--bg-recessed);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
-  margin-bottom: 6px;
-}
-
-.quote-text {
-  margin: 4px 0 0;
-  padding-left: 8px;
-  border-left: 2px solid var(--accent);
-  font-size: 12.5px;
-}
-
-.ver-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 5px 0;
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 12px;
-}
-
-.danger-zone {
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: flex-start;
-}
-
-.muted-note {
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-@media (max-width: 960px) {
-  .master-detail,
-  .create-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .detail-sticky {
-    position: static;
-    max-height: none;
-  }
+@media (max-width:640px) {
+  .filters { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+  .search { flex-basis:100%; max-width:none }
+  .memory-entry { padding:15px }
 }
 </style>

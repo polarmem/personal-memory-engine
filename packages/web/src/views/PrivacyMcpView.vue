@@ -1,24 +1,28 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { Download, Key, ShieldCheck, Trash2, Upload } from 'lucide-vue-next';
+import { Download, Key, ShieldCheck, Trash2, Upload, History, X } from 'lucide-vue-next';
 import type { ApiToken, AuditLogRecord, BackupArchive, McpScope } from '@pme/shared';
 import { api, ApiError } from '../api/client';
 
+import { useI18n } from '../utils/i18n';
+
+const { tx, locale } = useI18n();
+const loading = ref(true);
+const busy = ref(false);
 const emit = defineEmits<{ (e: 'telemetry-changed'): void }>();
 
-const ALL_SCOPES: McpScope[] = [
-  'memory:read',
-  'memory:write',
-  'memory:delete',
-  'memory:consolidate',
-  'profile:read',
-  'context:read',
-];
+const readScopes: McpScope[] = ['memory:read', 'profile:read', 'context:read'];
+const changeScopes: McpScope[] = ['memory:write', 'memory:consolidate', 'memory:delete'];
+const scopeNames: Record<McpScope, [string, string]> = {
+  'memory:read':['读取记忆','Read memories'], 'profile:read':['读取档案','Read profile'],
+  'context:read':['读取上下文','Read context'], 'memory:write':['写入记忆','Write memories'],
+  'memory:consolidate':['整理记忆','Consolidate'], 'memory:delete':['删除记忆','Delete memories'],
+};
 
 const tokens = ref<ApiToken[]>([]);
 const auditLogs = ref<AuditLogRecord[]>([]);
 const tokenName = ref('external-agent-readonly');
-const selectedScopes = ref<McpScope[]>(['memory:read', 'profile:read', 'context:read']);
+const selectedScopes = ref<McpScope[]>([...readScopes]);
 const expiresInDays = ref(30);
 const freshlyCreatedToken = ref('');
 
@@ -30,24 +34,23 @@ const errorMsg = ref('');
 const mcpEndpointUrl = `${window.location.origin}/mcp`;
 
 async function loadAll() {
+  loading.value = true;
+  errorMsg.value = '';
   try {
     const [t, a] = await Promise.all([api.listMcpTokens(), api.listAuditLogs(60)]);
     tokens.value = t.tokens;
     auditLogs.value = a.logs;
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '加载隐私与审计数据失败';
-  }
-}
-
-function toggleScope(scope: McpScope) {
-  if (selectedScopes.value.includes(scope)) {
-    selectedScopes.value = selectedScopes.value.filter((s) => s !== scope);
-  } else {
-    selectedScopes.value = [...selectedScopes.value, scope];
+    errorMsg.value = err instanceof ApiError ? err.message : tx('无法加载令牌和审计记录。','Could not load tokens and audit logs.');
+  } finally {
+    loading.value = false;
   }
 }
 
 async function handleCreateToken() {
+  if (busy.value || restoring.value) return;
+  busy.value = true;
+  notice.value = '';
   errorMsg.value = '';
   freshlyCreatedToken.value = '';
   try {
@@ -57,25 +60,36 @@ async function handleCreateToken() {
       expiresInDays: expiresInDays.value,
     });
     freshlyCreatedToken.value = res.plaintextToken;
-    notice.value = 'MCP 最小权限令牌已签发（明文仅显示这一次，请妥善保存）';
+    notice.value = tx('令牌已创建。请妥善保存，关闭后无法再次查看。','Token created. Save it safely. It cannot be viewed again.');
     await loadAll();
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '签发失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('签发失败。','Could not create this token.');
+  } finally {
+    busy.value = false;
   }
 }
 
-async function handleRevoke(id: string) {
+async function handleRevoke(token: ApiToken) {
+  if (busy.value || restoring.value || !window.confirm(tx('吊销这个令牌？使用它的应用将失去访问权限。','Revoke this token? Apps using it will lose access.') + ' ' + token.name)) return;
+  busy.value = true;
+  notice.value = '';
   errorMsg.value = '';
   try {
-    await api.revokeMcpToken(id);
-    notice.value = `令牌 ${id} 已吊销`;
+    await api.revokeMcpToken(token.id);
+    freshlyCreatedToken.value = '';
+    notice.value = tx('已吊销令牌：','Token revoked: ') + token.name;
     await loadAll();
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '吊销令牌失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('吊销失败。','Could not revoke this token.');
+  } finally {
+    busy.value = false;
   }
 }
 
 async function handleExport() {
+  if (busy.value || restoring.value) return;
+  busy.value = true;
+  notice.value = '';
   errorMsg.value = '';
   try {
     const archive = await api.exportBackup();
@@ -86,16 +100,18 @@ async function handleExport() {
     a.download = `pme-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    notice.value = '完整记忆归档（pme_backup_v2，含图谱关系事件与稳定证据 ID，不含任何第三方密钥和密码哈希）已导出';
+    notice.value = tx('已生成备份，正在下载。','Backup created. Download started.');
     await loadAll();
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '导出失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('导出失败。','Could not export the backup.');
+  } finally {
+    busy.value = false;
   }
 }
 
 async function handleRestore() {
-  if (restoring.value || !restoreJsonText.value.trim()) return;
-  if (!window.confirm('恢复备份将用归档内容替换当前账号的记忆、图谱与会话，确定继续吗？')) return;
+  if (busy.value || restoring.value || !restoreJsonText.value.trim()) return;
+  if (!window.confirm(tx('恢复将覆盖当前账号的记忆、图谱与会话，确定继续吗？','Restore and overwrite the memories, graph and conversations for this account?'))) return;
   errorMsg.value = '';
   notice.value = '';
   restoring.value = true;
@@ -103,11 +119,11 @@ async function handleRestore() {
     const parsed = JSON.parse(restoreJsonText.value) as BackupArchive;
     const res = await api.restoreBackup(parsed);
     restoreJsonText.value = '';
-    notice.value = `备份恢复完成（generation=${res.restoredGeneration}，已重建 FTS5 与向量索引）`;
+    notice.value = tx('已恢复备份，并重建索引。版本：','Backup restored and reindexed. Generation: ') + res.restoredGeneration;
     await loadAll();
     emit('telemetry-changed');
   } catch (err) {
-    errorMsg.value = err instanceof ApiError ? err.message : '备份 JSON 格式无效或校验失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('备份 JSON 格式无效或校验失败。','Invalid backup JSON or validation failed.');
   } finally {
     restoring.value = false;
   }
@@ -118,161 +134,115 @@ onMounted(loadAll);
 
 <template>
   <div class="page-pad">
-    <div v-if="notice" class="alert-banner alert-ok" style="margin-bottom: 12px">{{ notice }}</div>
-    <div v-if="errorMsg" class="alert-banner alert-warn" style="margin-bottom: 12px">{{ errorMsg }}</div>
+    <div v-if="notice" class="alert-banner alert-ok" role="status">{{ notice }}</div>
+    <div v-if="errorMsg" class="alert-banner alert-warn row between" role="alert">
+      {{ errorMsg }} <button class="btn btn-sm" :disabled="busy || restoring || loading" @click="loadAll">{{ tx('刷新列表','Refresh lists') }}</button>
+    </div>
 
-    <div class="two-col" style="margin-bottom: 14px">
-      <!-- MCP Token & Permission Isolation -->
-      <div class="panel">
-        <div class="panel-header"><span class="panel-title">外部 Agent MCP 权限隔离令牌（Streamable HTTP）</span></div>
-        <div class="panel-body" style="display: flex; flex-direction: column; gap: 10px">
-          <div class="mono" style="font-size: 11.5px; background: var(--bg-recessed); padding: 8px 10px; border-radius: var(--radius-sm); overflow-wrap: anywhere">
-            Endpoint: POST {{ mcpEndpointUrl }}
+    <div class="two-col">
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title"><Key :size="17"/>{{ tx('MCP 访问令牌','MCP access tokens') }}</h2><span class="muted">Streamable HTTP</span></div>
+        <form class="panel-body stack" @submit.prevent="handleCreateToken">
+          <code class="endpoint">POST {{ mcpEndpointUrl }}</code>
+          <div class="token-fields">
+            <label class="field">{{ tx('应用或令牌名称','App or token name') }}<input v-model="tokenName" class="input" :disabled="busy" required /></label>
+            <label class="field">{{ tx('有效天数','Days valid') }}<input v-model.number="expiresInDays" type="number" min="1" max="365" class="input" :disabled="busy" required /></label>
           </div>
-
-          <div style="display: flex; gap: 8px">
-            <input v-model="tokenName" class="input" placeholder="令牌名称（如 gemini-cli / codex-agent）" />
-            <input v-model.number="expiresInDays" type="number" min="1" max="365" class="input mono" style="width: 82px" title="有效天数" />
-          </div>
-
-          <div style="display: flex; flex-wrap: wrap; gap: 6px">
-            <label v-for="s in ALL_SCOPES" :key="s" class="scope-pill mono">
-              <input type="checkbox" :checked="selectedScopes.includes(s)" @change="toggleScope(s)" />
-              {{ s }}
-            </label>
-          </div>
-
-          <button class="btn btn-primary" :disabled="!tokenName.trim() || selectedScopes.length === 0" @click="handleCreateToken">
-            <Key :size="13" /> 签发最小权限 MCP 令牌
-          </button>
-
-          <div v-if="freshlyCreatedToken" class="alert-banner alert-ok mono" style="word-break: break-all; font-size: 11.5px">
-            Bearer {{ freshlyCreatedToken }}
-          </div>
-
-          <div style="overflow-x: auto">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>名称</th>
-                <th>权限范围</th>
-                <th>状态</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="t in tokens" :key="t.id">
-                <td style="font-weight: 500">{{ t.name }}</td>
-                <td class="mono" style="font-size: 11px">{{ t.scopes.join(', ') }}</td>
-                <td>
-                  <span class="chip" :class="t.revokedAt ? 'chip-warn' : 'chip-fact'">
-                    {{ t.revokedAt ? 'REVOKED' : 'ACTIVE' }}
-                  </span>
-                </td>
-                <td>
-                  <button
-                    v-if="!t.revokedAt"
-                    class="btn btn-danger btn-sm"
-                    aria-label="吊销令牌"
-                    title="吊销令牌"
-                    @click="handleRevoke(t.id)"
-                  >
-                    <Trash2 :size="12" />
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          </div>
-        </div>
-      </div>
-
-      <!-- Data Export, Backup & Restore -->
-      <div class="panel">
-        <div class="panel-header"><span class="panel-title">数据主权：导出、备份恢复与保留周期说明</span></div>
-        <div class="panel-body" style="display: flex; flex-direction: column; gap: 10px">
-          <div class="alert-banner" style="font-size: 12px; display: flex; gap: 8px; align-items: flex-start">
-            <ShieldCheck :size="15" style="flex-shrink: 0; margin-top: 2px" />
-            <div>
-              删除记忆会立即从 D1、FTS5 倒排索引和向量索引中清除，并自动协调远端 Vectorize 清理。可选云端快照（R2）默认保留 30 天后由 Cron 自动清除；已下载到本地的离线 JSON 备份由用户自行管理。
+          <fieldset v-for="(group,index) in [readScopes,changeScopes]" :key="index" :disabled="busy">
+            <legend>{{ index ? tx('允许变更','Allow changes') : tx('只读权限','Read access') }}</legend>
+            <div class="scopes">
+              <label v-for="s in group" :key="s" class="scope-pill check">
+                <input v-model="selectedScopes" type="checkbox" :value="s" />
+                <span>{{ tx(...scopeNames[s]) }}<code>{{ s }}</code></span>
+              </label>
             </div>
+          </fieldset>
+          <p v-if="changeScopes.some(s => selectedScopes.includes(s))" class="alert-banner alert-warn">{{ tx('此令牌可以修改记忆。仅授予应用确实需要的权限。','This token can modify memories. Grant only the access this app needs.') }}</p>
+          <div v-if="freshlyCreatedToken" class="alert-banner alert-ok">
+            <div class="row between">
+              <b>{{ tx('仅显示一次，请立即保存','Shown once. Save now.') }}</b>
+              <button type="button" class="btn btn-sm" @click="freshlyCreatedToken = ''; notice = ''"><X :size="14"/>{{ tx('关闭','Dismiss') }}</button>
+            </div>
+            <code class="token">Bearer {{ freshlyCreatedToken }}</code>
           </div>
-
-          <button class="btn btn-primary" @click="handleExport">
-            <Download :size="14" /> 导出完整个人记忆备份（pme_backup_v2.json）
+          <button v-else class="btn btn-primary" :disabled="busy || restoring || !tokenName.trim() || !selectedScopes.length">
+            <Key :size="14"/>{{ tx('创建令牌','Create token') }}
           </button>
-
-          <label style="font-size: 12px; font-weight: 600; color: var(--ink-secondary)">从 JSON 归档恢复（兼容 pme_backup_v1 / v2，校验结构并原子重建索引）</label>
-          <textarea
-            v-model="restoreJsonText"
-            class="textarea mono"
-            rows="5"
-            placeholder='粘贴 pme_backup_v2 或 pme_backup_v1 JSON 内容…'
-          />
-          <button class="btn" :disabled="restoring || !restoreJsonText.trim()" @click="handleRestore">
-            <Upload :size="14" /> {{ restoring ? '正在恢复…' : '校验并恢复备份' }}
+        </form>
+        <div v-if="!tokens.length" class="empty-state rule">{{ loading ? tx('正在加载…','Loading…') : errorMsg ? '—' : tx('暂无访问令牌。','No access tokens yet.') }}</div>
+        <div v-for="t in tokens" :key="t.id" class="panel-body toolbar rule">
+          <div class="grow">
+            <div class="row">
+              <b>{{ t.name }}</b>
+              <span v-if="t.revokedAt" class="chip chip-warn">{{ tx('已吊销','Revoked') }}</span>
+              <span v-else-if="t.expiresAt <= Date.now()" class="chip chip-neutral">{{ tx('已过期','Expired') }}</span>
+              <span v-else class="chip chip-fact">{{ tx('有效至 ','Until ') }}{{ new Date(t.expiresAt).toLocaleDateString(locale === 'zh' ? 'zh-CN' : 'en-US') }}</span>
+            </div>
+            <code class="muted">{{ t.scopes.join(' · ') }}</code>
+          </div>
+          <button v-if="!t.revokedAt" class="btn btn-danger btn-sm" :aria-label="tx('吊销令牌 ','Revoke token ') + t.name" :disabled="busy || restoring" @click="handleRevoke(t)">
+            <Trash2 :size="14"/>{{ tx('吊销','Revoke') }}
           </button>
         </div>
-      </div>
+      </section>
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title"><ShieldCheck :size="18"/>{{ tx('备份与恢复','Backup & restore') }}</h2></div>
+        <div class="panel-body stack">
+          <p class="muted">{{ tx('完整备份包含会话、记忆、关系事件和证据 ID，不包含第三方密钥或密码哈希。请妥善保管本地副本。','The archive includes conversations, memories, graph events and evidence IDs, not provider keys or password hashes. Keep local copies safe.') }}</p>
+          <button class="btn" :disabled="busy || restoring" @click="handleExport"><Download :size="15"/>{{ tx('下载完整备份','Download backup') }} · JSON v2</button>
+          <details>
+            <summary>{{ tx('删除与保留周期','Deletion and retention') }}</summary>
+            <p class="muted">{{ tx('删除记忆会清理 D1、FTS5 和向量索引，并协调清理远端 Vectorize。可选的 R2 快照默认保留 30 天后定期清理。下载的本地备份需自行管理。','Deletion clears D1, FTS5 and vector indexes and schedules remote Vectorize cleanup. Optional R2 snapshots are retained for 30 days by default. Manage your own downloaded copies.') }}</p>
+          </details>
+        </div>
+        <div class="panel-body stack rule">
+          <label class="field">{{ tx('从 JSON 恢复','Restore from JSON') }}
+            <textarea v-model="restoreJsonText" class="textarea mono" rows="4" spellcheck="false" :disabled="restoring" :placeholder="tx('粘贴 pme_backup_v1 或 v2 内容…','Paste pme_backup_v1 or v2 JSON…')" />
+          </label>
+          <p class="muted">{{ tx('恢复会覆盖当前会话、记忆和图谱，并重建索引。','Restoring replaces conversations, memories and graph data and rebuilds the indexes.') }}</p>
+          <button class="btn btn-danger" :disabled="busy || restoring || !restoreJsonText.trim()" @click="handleRestore">
+            <Upload :size="15"/>{{ restoring ? tx('恢复中…','Restoring…') : tx('校验并恢复备份','Validate and restore') }}
+          </button>
+        </div>
+      </section>
     </div>
-
-    <!-- Security Audit Log -->
-    <div class="panel" style="overflow-x: auto">
-      <div class="panel-header"><span class="panel-title">安全与记忆修改审计日志 ({{ auditLogs.length }})</span></div>
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>时间</th>
-            <th>操作者</th>
-            <th>动作</th>
-            <th>级别</th>
-            <th>资源</th>
-            <th class="mono">明细</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="log in auditLogs" :key="log.id">
-            <td class="mono" style="white-space: nowrap">{{ new Date(log.createdAt).toLocaleString('zh-CN') }}</td>
-            <td class="mono">{{ log.actorType }}</td>
-            <td class="mono" style="font-weight: 500">{{ log.action }}</td>
-            <td>
-              <span
-                class="chip"
-                :class="log.severity === 'error' || log.severity === 'warning' ? 'chip-warn' : 'chip-neutral'"
-              >
-                {{ log.severity }}
-              </span>
-            </td>
-            <td class="mono">{{ log.resourceType }} {{ log.resourceId ?? '' }}</td>
-            <td class="mono" style="font-size: 11px; color: var(--ink-muted)">{{ JSON.stringify(log.detail) }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <section class="panel">
+      <div class="panel-header"><h2 class="panel-title"><History :size="17"/>{{ tx('审计日志','Audit log') }}<span class="chip chip-neutral">{{ auditLogs.length }}</span></h2></div>
+      <div v-if="!auditLogs.length" class="empty-state">{{ loading ? tx('正在加载…','Loading…') : errorMsg ? '—' : tx('暂无审计记录。','No audit events yet.') }}</div>
+      <details v-for="log in auditLogs" :key="log.id" class="audit">
+        <summary>
+          <time>{{ new Date(log.createdAt).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US') }}</time>
+          <span class="chip" :class="log.severity === 'error' || log.severity === 'warning' ? 'chip-warn' : 'chip-neutral'">{{ log.severity }}</span>
+          <code>{{ log.action }}</code>
+        </summary>
+        <p class="muted">{{ tx('操作者','Actor') }} · {{ log.actorType }}　{{ tx('资源','Resource') }} · {{ log.resourceType }} {{ log.resourceId ?? '' }}</p>
+        <pre class="endpoint">{{ JSON.stringify(log.detail,null,2) }}</pre>
+      </details>
+    </section>
   </div>
 </template>
-
 <style scoped>
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-
-.scope-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  padding: 3px 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-
-@media (max-width: 920px) {
-  .two-col {
-    grid-template-columns: 1fr;
-  }
+.two-col { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(305px,1fr); gap:18px; align-items:start }
+.endpoint { display:block; border-radius:var(--radius-sm); background:var(--bg-recessed); color:var(--ink-secondary); line-height:1.6; padding:10px 12px; font-size:12px; white-space:pre-wrap; margin:0 }
+.token-fields { display:grid; grid-template-columns:minmax(0,1fr) 94px; gap:10px }
+.token { display:block; margin-top:10px; user-select:all }
+fieldset { border:0; padding:0; min-width:0; margin:0 }
+legend { padding:0; font-size:13px; color:var(--ink-secondary); font-weight:550; margin-bottom:7px }
+.scopes { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:8px }
+.scope-pill { padding:9px; border:1px solid var(--border-subtle); border-radius:var(--radius-sm); font-size:13px }
+.scope-pill:has(:checked) { background:var(--accent-soft); border-color:transparent }
+.scope-pill code { display:block; color:var(--ink-secondary); font-size:10px }
+.rule,.audit+.audit { border-top:1px solid var(--border-subtle) }
+summary { font-size:13px; color:var(--ink-secondary) }
+.audit { padding:13px 18px }
+.audit time { display:inline-block; min-width:170px; font-variant-numeric:tabular-nums }
+.audit summary code { color:var(--ink-primary); margin-left:10px }
+details p { margin:10px 0 }
+@media(max-width:1120px) { .two-col { grid-template-columns:minmax(0,1fr) } }
+@media(max-width:600px) {
+  .audit summary code { display:block; margin:6px 0 0 15px }
+  .audit { padding:12px }
+  .scopes { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .scope-pill { flex-direction:column; align-items:start; gap:4px }
 }
 </style>

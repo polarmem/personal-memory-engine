@@ -3,15 +3,14 @@ import { onMounted, ref } from 'vue';
 import type { MemoryCategory, MemoryRecord } from '@pme/shared';
 import { api, ApiError, type UserProfileResponse } from '../api/client';
 
-const CATEGORY_LABELS: Record<MemoryCategory, string> = {
-  preference: '偏好与习惯 · Preferences',
-  personality_pattern: '性格与思维模式 · Personality & Patterns',
-  skill_knowledge: '技能与知识背景 · Skills & Knowledge',
-  long_term_goal: '长期目标 · Long-Term Goals',
-  project: '项目与进展 · Projects',
-  relationship: '人际关系 · Relationships',
-  life_experience: '人生经历 · Life Experience',
-  explicit_fact: '明确陈述事实 · Explicit Facts',
+import { Pencil, Trash2, BookOpen, BriefcaseBusiness, Flag, Heart, SlidersHorizontal, Contact, Users, MapPin } from 'lucide-vue-next';
+import { useI18n } from '../utils/i18n';
+import { categories, category, statusLabel } from '../utils/labels';
+const { tx } = useI18n();
+const emit = defineEmits<{ (e: 'telemetry-changed'): void }>();
+const glyphs = {
+  preference: SlidersHorizontal, personality_pattern: Heart, skill_knowledge: BookOpen,
+  long_term_goal: Flag, project: BriefcaseBusiness, relationship: Users, life_experience: MapPin, explicit_fact: Contact,
 };
 
 const includeInferred = ref(false);
@@ -31,7 +30,7 @@ function editItem(item: MemoryRecord) {
 
 async function changeItem(item: MemoryRecord, remove = false) {
   if (saving.value) return;
-  if (remove && !window.confirm('删除这条画像及对应的长期记忆？原始对话仍保留。')) return;
+  if (remove && !window.confirm(tx('删除这条画像及对应的长期记忆？原始对话仍保留。', 'Delete this memory? Original conversations are kept.'))) return;
   saving.value = true;
   error.value = '';
   try {
@@ -39,17 +38,21 @@ async function changeItem(item: MemoryRecord, remove = false) {
     else await api.updateMemory(item.id, { expectedVersion: item.version, content: draft.value.trim(), category: draftCategory.value });
     editing.value = null;
     await loadProfile();
+    emit('telemetry-changed');
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : '保存画像失败';
+    error.value = cause instanceof ApiError ? cause.message : tx('保存画像失败', 'Could not save this memory');
   } finally {
     saving.value = false;
   }
 }
 
 async function loadProfile() {
+  error.value = '';
   loading.value = true;
   try {
     profile.value = await api.getProfile(includeInferred.value);
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.message : tx('无法载入画像','Could not load profile');
   } finally {
     loading.value = false;
   }
@@ -61,125 +64,67 @@ onMounted(loadProfile);
 <template>
   <div class="page-pad">
     <div class="kpi-strip" v-if="profile">
-      <div class="kpi-cell">
-        <div class="kpi-label">Active Memories</div>
-        <div class="kpi-value">{{ profile.totalActive }}</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Pending Confirmation</div>
-        <div class="kpi-value" :style="profile.pendingConfirmationCount > 0 ? 'color: var(--warn-fg)' : ''">
-          {{ profile.pendingConfirmationCount }}
-        </div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Profile Domains Populated</div>
-        <div class="kpi-value">{{ profile.sections.filter((s) => s.items.length > 0).length }} / 8</div>
-      </div>
+      <div class="kpi-cell"><div class="kpi-label">{{ tx('有效记忆','Active memories') }}</div><div class="kpi-value">{{ profile.totalActive }}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">{{ tx('待确认','Pending') }}</div><div class="kpi-value" :class="{ pending:profile.pendingConfirmationCount }">{{ profile.pendingConfirmationCount }}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">{{ tx('画像维度','Domains') }}</div><div class="kpi-value">{{ profile.sections.filter(s=>s.items.length).length }} <small>/ {{ categories.length }}</small></div></div>
     </div>
-
-    <div class="panel" style="margin-bottom: 14px">
-      <div class="panel-body" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px">
-        <span style="font-size: 12.5px; color: var(--ink-secondary)">
-          个人画像严格区分「客观事实 / 用户自述」与「模型推断」，未确认的敏感推断默认隔离。
-        </span>
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer">
-          <input v-model="includeInferred" type="checkbox" @change="loadProfile" />
-          同时显示未确认的模型推断（以琥珀色标签标出）
-        </label>
-      </div>
+    <div class="row between">
+      <p class="muted">{{ tx('未确认的推断默认隐藏。','Unconfirmed inferences are hidden by default.') }}</p>
+      <label class="check"><input type="checkbox" :disabled="loading" v-model="includeInferred" @change="loadProfile"/>{{ tx('显示模型推断','Include inferences') }}</label>
     </div>
-
-    <div v-if="error" role="alert" class="alert-banner alert-warn">{{ error }}</div>
-    <div v-if="loading" class="mono" style="color: var(--ink-muted)">Loading profile…</div>
-
+    <div v-if="error" role="alert" class="alert-banner alert-warn">{{ error }} <button class="text-button" @click="loadProfile">{{ tx('重试','Retry') }}</button></div>
+    <div v-if="loading" role="status" class="muted">{{ tx('正在读取画像…','Loading profile…') }}</div>
     <div v-else-if="profile" class="profile-grid">
+      <div v-if="!profile.sections.length" class="empty-state panel">{{ tx('还没有画像记录。','No profile memories yet.') }}</div>
       <section v-for="sec in profile.sections" :key="sec.category" class="panel">
         <div class="panel-header">
-          <h2 class="panel-title">{{ CATEGORY_LABELS[sec.category] }}</h2>
-          <span class="chip chip-neutral">{{ sec.items.length }}</span>
+          <h2 class="panel-title"><component :is="glyphs[sec.category]" :size="18" />{{ category(sec.category) }}</h2>
+          <span class="chip chip-neutral mono">{{ sec.items.length }}</span>
         </div>
-        <div class="panel-body">
-          <div v-if="sec.items.length === 0" style="color: var(--ink-muted); font-size: 12px">
-            尚未积累该维度的记忆。
-          </div>
-          <ul v-else class="dossier-list">
-            <li v-for="item in sec.items" :key="item.id" class="dossier-item">
-              <form v-if="editing === item.id" class="dossier-edit" @submit.prevent="changeItem(item)">
-                <textarea v-model="draft" class="input" aria-label="画像内容" required />
-                <select v-model="draftCategory" class="select" aria-label="画像分类">
-                  <option v-for="(label, category) in CATEGORY_LABELS" :key="category" :value="category">{{ label }}</option>
-                </select>
-                <div class="item-actions">
-                  <button class="btn btn-primary btn-sm" :disabled="saving || !draft.trim()">保存</button>
-                  <button type="button" class="btn btn-sm" :disabled="saving" @click="editing = null">取消</button>
+        <p v-if="!sec.items.length" class="panel-body muted">{{ tx('暂无相关记忆。','No memories here yet.') }}</p>
+        <ul v-else class="dossier-list">
+          <li v-for="item in sec.items" :key="item.id" class="dossier-item">
+            <form v-if="editing === item.id" class="stack" @submit.prevent="changeItem(item)">
+              <textarea v-model="draft" class="input" :aria-label="tx('画像内容','Description')" required />
+              <select v-model="draftCategory" class="select" :aria-label="tx('画像分类','Category')">
+                <option v-for="c in categories" :key="c" :value="c">{{ category(c) }}</option>
+              </select>
+              <div class="row">
+                <button class="btn btn-primary btn-sm" :disabled="saving || !draft.trim()">{{ tx('保存','Save') }}</button>
+                <button type="button" class="btn btn-sm" :disabled="saving" @click="editing = null">{{ tx('取消','Cancel') }}</button>
+              </div>
+            </form>
+            <template v-else>
+              <p>{{ item.content }}</p>
+              <div class="row between">
+                <div class="row">
+                  <span class="chip" :class="item.epistemicType === 'objective_fact' ? 'chip-fact' : item.epistemicType === 'user_statement' ? 'chip-stmt' : 'chip-infer'">{{ statusLabel(item.epistemicType) }}</span>
+                  <span class="muted">{{ tx('置信度','Confidence') }} {{ item.confidence.toFixed(2) }}</span>
                 </div>
-              </form>
-              <div v-else class="dossier-content">
-                <div>{{ item.content }}</div>
-                <div class="item-actions">
-                  <button class="btn btn-sm" :disabled="saving" @click="editItem(item)">编辑</button>
-                  <button class="btn btn-danger btn-sm" :disabled="saving" @click="changeItem(item, true)">删除</button>
+                <div class="row">
+                  <button class="btn btn-sm btn-ghost" :disabled="saving" :aria-label="tx('编辑','Edit')" :title="tx('编辑','Edit')" @click="editItem(item)"><Pencil :size="15"/></button>
+                  <button class="btn btn-sm btn-ghost remove" :disabled="saving" :aria-label="tx('删除','Delete')" :title="tx('删除','Delete')" @click="changeItem(item,true)"><Trash2 :size="15"/></button>
                 </div>
               </div>
-              <div style="display: flex; gap: 4px; flex-shrink: 0">
-                <span
-                  class="chip"
-                  :class="
-                    item.epistemicType === 'objective_fact'
-                      ? 'chip-fact'
-                      : item.epistemicType === 'user_statement'
-                        ? 'chip-stmt'
-                        : 'chip-infer'
-                  "
-                >
-                  {{ item.epistemicType }}
-                </span>
-                <span class="chip chip-neutral mono">{{ item.confidence.toFixed(2) }}</span>
-              </div>
-            </li>
-          </ul>
-        </div>
+            </template>
+          </li>
+        </ul>
       </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.profile-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-
-.dossier-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.dossier-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 13px;
-}
-
-.dossier-content,
-.dossier-edit { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.dossier-edit { display: grid; gap: 6px; }
-.item-actions { display: flex; gap: 6px; margin-top: 6px; }
-.dossier-item { flex-wrap: wrap; }
-
-.dossier-item:last-child {
-  border-bottom: 0;
-}
-
-@media (max-width: 860px) {
-  .profile-grid {
-    grid-template-columns: 1fr;
-  }
-}
+.profile-grid { columns:2; column-gap:18px }
+.profile-grid > section { break-inside:avoid; margin-bottom:18px; display:inline-block; vertical-align:top; width:100% }
+.dossier-list { list-style:none; margin:0; padding:0 19px }
+.dossier-item { padding:14px 0 }
+.dossier-item + .dossier-item { border-top:1px solid var(--border-subtle) }
+.dossier-item p { line-height:1.8; margin-bottom:7px }
+.dossier-item .row { gap:5px }
+.remove:hover:not(:disabled) { background:var(--warn-bg); color:var(--warn-fg) }
+.pending { color:var(--infer-fg) }
+.kpi-strip { grid-auto-flow:column; grid-template-columns:repeat(3,minmax(0,1fr)) }
+.kpi-cell+.kpi-cell { border-left:1px solid var(--border-strong) }
+@media (max-width:820px) { .profile-grid { columns:1 } }
 </style>

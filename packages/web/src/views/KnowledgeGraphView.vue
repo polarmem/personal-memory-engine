@@ -33,16 +33,21 @@ const STATE_OPTIONS = computed<Array<{ value: GraphOverviewState; label: string 
   { value: 'all', label: tx('全部可见状态', 'All visible states') },
 ]);
 
-const TYPE_STYLES: Record<GraphEntityType, { from: string; to: string; glow: string; tag: string; enTag: string }> = {
-  person: { from: '#3b82f6', to: '#1d4ed8', glow: 'rgba(59,130,246,0.45)', tag: '人物', enTag: 'Person' },
-  project: { from: '#10b981', to: '#047857', glow: 'rgba(16,185,129,0.45)', tag: '项目', enTag: 'Project' },
-  goal: { from: '#f59e0b', to: '#b45309', glow: 'rgba(245,158,11,0.45)', tag: '目标', enTag: 'Goal' },
-  knowledge: { from: '#8b5cf6', to: '#5b21b6', glow: 'rgba(139,92,246,0.45)', tag: '知识', enTag: 'Knowledge' },
-  event: { from: '#ef4444', to: '#b91c1c', glow: 'rgba(239,68,68,0.45)', tag: '事件', enTag: 'Event' },
-  place: { from: '#14b8a6', to: '#0f766e', glow: 'rgba(20,184,166,0.45)', tag: '地点', enTag: 'Place' },
-  organization: { from: '#64748b', to: '#334155', glow: 'rgba(100,116,139,0.4)', tag: '组织', enTag: 'Org' },
-  time: { from: '#94a3b8', to: '#475569', glow: 'rgba(148,163,184,0.4)', tag: '时间', enTag: 'Time' },
+const TYPE_STYLES = {
+  person: { ink:'#467471', tag:'人物', enTag:'Person' },
+  project: { ink:'#26604c', tag:'项目', enTag:'Project' },
+  goal: { ink:'#93612b', tag:'目标', enTag:'Goal' },
+  knowledge: { ink:'#695587', tag:'知识', enTag:'Knowledge' },
+  event: { ink:'#9c4f3f', tag:'事件', enTag:'Event' },
+  place: { ink:'#446685', tag:'地点', enTag:'Place' },
+  organization: { ink:'#495367', tag:'组织', enTag:'Org' },
+  time: { ink:'#656142', tag:'时间', enTag:'Time' },
 };
+function entityTypeLabel(type: GraphEntityType) {
+  return locale.value === 'en' ? TYPE_STYLES[type].enTag : TYPE_STYLES[type].tag;
+}
+const graphLoading = ref(false);
+const nodeSelection = computed(() => entities.value.find(e => e.id === selectedId.value));
 
 const entities = ref<GraphEntity[]>([]);
 const edges = ref<GraphEdge[]>([]);
@@ -112,29 +117,32 @@ const svgRef = ref<SVGSVGElement | null>(null);
 let graphReqSeq = 0;
 let edgeReqSeq = 0;
 
+// Place the highest degree node at the centre if the owner isn't in this slice.
+// Each ring gets capacity proportional to its circumference, not a single
+// increasingly crowded orbit. Keep manual arrangements on a plain refresh.
+const graphScale = computed(() => Math.min(1, 4.6 / Math.sqrt(Math.max(entities.value.length, 1))));
+const dense = computed(() => entities.value.length > 24);
+const labelVisible = (id: string) => !dense.value || selectedId.value === id || hoveredNodeId.value === id || zoom.value >= 2.8;
+const visibleName = (name: string) => [...name].length > 14 ? [...name].slice(0,13).join('') + '…' : name;
 function layoutNodes(list: GraphEntity[], forceReset = false) {
-  const cx = 360;
-  const cy = 240;
-  const owner = list.find((e) => e.canonicalName === 'Owner');
-  const others = list.filter((e) => e.id !== owner?.id);
-  const radius = Math.min(205, Math.max(172, others.length * 42));
-  const next: Record<string, { x: number; y: number }> = {};
-
-  if (owner) {
-    next[owner.id] = !forceReset && positions.value[owner.id] ? positions.value[owner.id]! : { x: cx, y: cy };
-  }
-  others.forEach((ent, idx) => {
-    const existing = !forceReset ? positions.value[ent.id] : undefined;
-    if (existing) {
-      next[ent.id] = existing;
-    } else {
-      const angle = (idx / Math.max(1, others.length)) * Math.PI * 2 - Math.PI / 2;
-      next[ent.id] = {
-        x: Math.round(cx + Math.cos(angle) * radius),
-        y: Math.round(cy + Math.sin(angle) * radius * 0.86),
-      };
+  if (!forceReset && list.length === Object.keys(positions.value).length && list.every(x => positions.value[x.id])) return;
+  const sorted = list.slice().sort((a,b) => (degreeMap.value[b.id] ?? 0) - (degreeMap.value[a.id] ?? 0));
+  const hub = sorted.find(x => x.canonicalName === 'Owner') ?? sorted[0];
+  const next: Record<string, { x:number; y:number }> = {};
+  if (hub) next[hub.id] = { x:360, y:240 };
+  const others = sorted.filter(x => x.id !== hub?.id);
+  const rings = Math.max(1, Math.ceil((Math.sqrt(1 + others.length * .8) - 1) / 2));
+  let start = 0;
+  for (let ring = 1; ring <= rings; ring++) {
+    const end = Math.round(others.length * ring * (ring + 1) / (rings * (rings + 1)));
+    const r = ring/rings;
+    const n = end-start;
+    for (let i=0; i<n; i++) {
+      const rad = (i + (ring%2 === 0 ? .5 : 0)) * Math.PI*2/n - (n%2 ? Math.PI/2 : 0);
+      next[others[start + i]!.id] = { x:360 + Math.round(246*r*Math.cos(rad)), y:240 + Math.round(175*r*Math.sin(rad)) };
     }
-  });
+    start = end;
+  }
   positions.value = next;
 }
 
@@ -149,7 +157,7 @@ function autoArrange() {
 }
 
 function adjustZoom(delta: number) {
-  zoom.value = Math.max(0.55, Math.min(2.2, Number((zoom.value + delta).toFixed(2))));
+  zoom.value = Math.max(0.55, Math.min(4.5, Number((zoom.value + delta).toFixed(2))));
 }
 
 function onWheel(ev: WheelEvent) {
@@ -159,6 +167,7 @@ function onWheel(ev: WheelEvent) {
 
 async function loadGraph() {
   const reqId = ++graphReqSeq;
+  graphLoading.value = true;
   errorMsg.value = '';
   try {
     const res = await api.getGraph({
@@ -185,7 +194,9 @@ async function loadGraph() {
     }
   } catch (err) {
     if (reqId !== graphReqSeq) return;
-    errorMsg.value = err instanceof ApiError ? err.message : '加载知识图谱失败';
+    errorMsg.value = err instanceof ApiError ? err.message : tx('加载知识图谱失败','Could not load graph');
+  } finally {
+    if (reqId === graphReqSeq) graphLoading.value = false;
   }
 }
 
@@ -328,7 +339,7 @@ function isEdgeDimmed(ed: GraphEdge): boolean {
 
 function nodeRadius(ent: GraphEntity): number {
   const base = ent.canonicalName === 'Owner' ? 23 : 17 + Math.min(6, (degreeMap.value[ent.id] ?? 0) * 1.4);
-  return selectedId.value === ent.id ? base + 3 : base;
+  return Math.max(5, Math.round(base * graphScale.value)) + (selectedId.value === ent.id ? 3 : 0);
 }
 
 function entityName(id: string) {
@@ -336,11 +347,10 @@ function entityName(id: string) {
 }
 
 function edgeStroke(state: EdgeLifecycleState, isHighlighted: boolean): string {
-  if (isHighlighted) return '#60a5fa';
-  if (state === 'pending_confirmation') return '#f59e0b';
-  if (state === 'ended') return '#64748b';
-  if (state === 'outdated' || state === 'rejected') return '#475569';
-  return '#38bdf8';
+  if (isHighlighted) return 'var(--accent)';
+  if (state === 'pending_confirmation') return 'var(--infer-fg)';
+  if (state === 'active') return 'var(--link-ink)';
+  return 'var(--ink-muted)';
 }
 
 function edgeMarker(state: EdgeLifecycleState, isHighlighted: boolean): string {
@@ -395,8 +405,8 @@ const edgeGeometry = computed(() => {
       const ey = p2.y - (dy / len) * r2;
       const mx = (sx + ex) / 2;
       const my = (sy + ey) / 2;
-      const label = edgeText(ed);
-      const pillWidth = Math.max(54, label.length * 6.8 + 16);
+      const label = visibleName(edgeText(ed));
+      const pillWidth = Math.max(54, [...label].reduce((n,c) => n + (c.charCodeAt(0)>255 ? 11 : 6.8), 18));
 
       if (count === 1) {
         map[ed.id] = { d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`, labelX: mx, labelY: my, pillWidth };
@@ -495,24 +505,24 @@ onMounted(loadGraph);
 </script>
 
 <template>
-  <div class="page-pad">
-    <div class="panel" style="margin-bottom: 14px">
-      <div class="panel-body" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center">
-        <select v-model="stateFilter" class="select" style="width: 170px" @change="loadGraph">
+  <div class="page-pad atlas">
+    <div class="graph-tools">
+      <div class="row">
+        <select v-model="stateFilter" class="select graph-status" :aria-label="tx('关系状态','Relationship status')" @change="loadGraph">
           <option v-for="opt in STATE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
         </select>
-        <select v-model="typeFilter" class="select" style="width: 155px" @change="loadGraph">
+        <select v-model="typeFilter" class="select" :aria-label="tx('实体类型','Entity type')" @change="loadGraph">
           <option value="">{{ tx('全部实体类型', 'All entity types') }}</option>
-          <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ locale === 'en' ? TYPE_STYLES[t].enTag : `${t} · ${TYPE_STYLES[t].tag}` }}</option>
+          <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ entityTypeLabel(t) }}</option>
         </select>
-        <form style="display: flex; gap: 6px" @submit.prevent="loadGraph">
+        <form class="toolbar find-form" @submit.prevent="loadGraph">
           <input v-model="entityQuery" class="input" maxlength="128" :aria-label="tx('实体名称或别名', 'Entity name or alias')" :placeholder="tx('搜索实体或别名', 'Search entities or aliases')" />
           <button class="btn">{{ tx('查找', 'Find') }}</button>
         </form>
         <button class="btn" @click="loadGraph"><RefreshCw :size="13" /> {{ tx('刷新图谱', 'Refresh') }}</button>
         <button class="btn" @click="autoArrange"><Sparkles :size="13" /> {{ tx('重新排布', 'Auto Layout') }}</button>
         <span class="mono" style="margin-left: auto; font-size: 12px; color: var(--ink-secondary)">
-          {{ entities.length }} nodes · {{ edges.length }} edges · {{ links.length }} links
+          {{ entities.length }} {{ tx('节点','nodes') }} · {{ edges.length }} {{ tx('关系','edges') }} · {{ links.length }} {{ tx('链接','links') }}
         </span>
       </div>
     </div>
@@ -521,29 +531,29 @@ onMounted(loadGraph);
       {{ tx('当前子图已达展示上限，部分节点或边未全部绘制；可通过实体类型或状态筛选缩小范围。', 'Subgraph reached display cap. Filter by entity type or state to narrow the view.') }}
     </div>
     <div v-if="noticeMsg" class="alert-banner alert-ok" style="margin-bottom: 12px">{{ noticeMsg }}</div>
-    <div v-if="errorMsg" class="alert-banner alert-warn" style="margin-bottom: 12px">{{ errorMsg }}</div>
+    <div v-if="errorMsg" class="alert-banner alert-warn" role="alert" style="margin-bottom: 12px">{{ errorMsg }}</div>
 
     <div class="graph-layout">
       <!-- Interactive Neural Constellation Canvas -->
       <div class="panel canvas-panel">
         <div class="panel-header canvas-header">
-          <span class="panel-title">{{ tx('个人记忆星图画布（滚轮缩放 · 拖拽平移/节点 · 点击连线看证据）', 'Neural Memory Constellation (Scroll to zoom · Drag to pan · Click edge for evidence)') }}</span>
+          <span class="panel-title">{{ tx('关系地图','Map of relationships') }}</span>
           <span class="legend-strip mono">
-            <span style="color: #38bdf8">━━ {{ tx('生效', 'Active') }}</span>
-            <span style="color: #94a3b8">╌╌ {{ tx('已结束', 'Ended') }}</span>
-            <span style="color: #f59e0b">╌╌ {{ tx('待确认', 'Pending') }}</span>
+            <span style="color: var(--link-ink)">━━ {{ tx('生效', 'Active') }}</span>
+            <span style="color: var(--ink-muted)">╌╌ {{ tx('已结束', 'Ended') }}</span>
+            <span style="color: var(--infer-fg)">╌╌ {{ tx('待确认', 'Pending') }}</span>
           </span>
         </div>
         <div class="svg-wrap">
           <!-- Floating glass zoom controls -->
           <div class="canvas-controls">
-            <button type="button" class="ctrl-btn" title="放大" @click="adjustZoom(0.18)">
+            <button type="button" class="ctrl-btn" :aria-label="tx('放大','Zoom in')" @click="adjustZoom(0.18)">
               <ZoomIn :size="14" />
             </button>
-            <button type="button" class="ctrl-btn" title="缩小" @click="adjustZoom(-0.18)">
+            <button type="button" class="ctrl-btn" :aria-label="tx('缩小','Zoom out')" @click="adjustZoom(-0.18)">
               <ZoomOut :size="14" />
             </button>
-            <button type="button" class="ctrl-btn" title="复位视角" @click="resetViewport">
+            <button type="button" class="ctrl-btn" :aria-label="tx('复位视角','Reset zoom')" @click="resetViewport">
               <Maximize2 :size="14" />
             </button>
             <span class="ctrl-zoom mono">{{ Math.round(zoom * 100) }}%</span>
@@ -567,64 +577,37 @@ onMounted(loadGraph);
                 <circle cx="12" cy="12" r="0.9" fill="rgba(148, 163, 184, 0.18)" />
               </pattern>
 
-              <!-- Ambient nebula glow -->
-              <radialGradient id="kg-nebula" cx="50%" cy="48%" r="58%">
-                <stop offset="0%" stop-color="rgba(56, 189, 248, 0.14)" />
-                <stop offset="55%" stop-color="rgba(99, 102, 241, 0.06)" />
-                <stop offset="100%" stop-color="rgba(15, 23, 42, 0)" />
-              </radialGradient>
-
-              <!-- Node glow filter -->
-              <filter id="node-glow" x="-50%" y="-50%" width="200%" height="200%">
-                <feGaussianBlur stdDeviation="4.5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-
-              <!-- Entity radial gradients -->
-              <radialGradient
-                v-for="t in ENTITY_TYPES"
-                :id="`grad-${t}`"
-                :key="t"
-                cx="35%"
-                cy="30%"
-                r="70%"
-              >
-                <stop offset="0%" :stop-color="TYPE_STYLES[t].from" />
-                <stop offset="100%" :stop-color="TYPE_STYLES[t].to" />
-              </radialGradient>
-
               <!-- Directional arrowheads -->
               <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8" />
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--link-ink)" />
               </marker>
               <marker id="arrow-highlight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#60a5fa" />
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--accent)" />
               </marker>
               <marker id="arrow-pending" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b" />
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--infer-fg)" />
               </marker>
               <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b" />
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ink-muted)" />
               </marker>
             </defs>
 
             <!-- Background layers -->
             <rect width="720" height="480" fill="url(#kg-dot-grid)" />
-            <rect width="720" height="480" fill="url(#kg-nebula)" />
+
 
             <!-- Subtle orbital guide rings -->
             <g :transform="`translate(${360 + pan.x}, ${240 + pan.y}) scale(${zoom}) translate(-360, -240)`">
-              <circle cx="360" cy="240" r="135" fill="none" stroke="rgba(148,163,184,0.09)" stroke-dasharray="3 6" />
-              <circle cx="360" cy="240" r="215" fill="none" stroke="rgba(148,163,184,0.06)" stroke-dasharray="2 8" />
+              <ellipse v-for="r in [0.5,1]" :key="r" cx="360" cy="240" :rx="246*r" :ry="175*r" fill="none" stroke="var(--border-strong)" stroke-dasharray="2 6" />
 
               <!-- Edges -->
               <g
                 v-for="ed in edges"
                 :key="ed.id"
-                class="edge-group"
+                class="edge-group" role="button" tabindex="0"
+                :aria-label="entityName(ed.srcEntityId) + ' ' + edgeText(ed) + ' ' + entityName(ed.dstEntityId)"
+                @keydown.enter.prevent="selectEdge(ed.id)" @keydown.space.prevent="selectEdge(ed.id)"
+                @focus="hoveredEdgeId=ed.id" @blur="hoveredEdgeId=null"
                 :class="{ 'is-dimmed': isEdgeDimmed(ed) }"
                 @pointerenter="hoveredEdgeId = ed.id"
                 @pointerleave="hoveredEdgeId = null"
@@ -644,7 +627,7 @@ onMounted(loadGraph);
                     v-if="selectedEdgeId === ed.id || hoveredEdgeId === ed.id"
                     :d="edgeGeometry[ed.id]!.d"
                     fill="none"
-                    stroke="rgba(96, 165, 250, 0.35)"
+                    stroke="var(--focus-ring)"
                     stroke-width="7"
                     stroke-linecap="round"
                   />
@@ -660,7 +643,7 @@ onMounted(loadGraph);
                     :class="{ 'edge-flow': ed.lifecycleState === 'active' && (selectedEdgeId === ed.id || hoveredEdgeId === ed.id || selectedId === ed.srcEntityId || selectedId === ed.dstEntityId) }"
                   />
                   <!-- Frosted pill badge for edge label -->
-                  <g :transform="`translate(${edgeGeometry[ed.id]!.labelX}, ${edgeGeometry[ed.id]!.labelY})`">
+                  <g v-if="edges.length <= 12 || hoveredEdgeId === ed.id || selectedEdgeId === ed.id" :transform="`translate(${edgeGeometry[ed.id]!.labelX}, ${edgeGeometry[ed.id]!.labelY})`">
                     <rect
                       :x="-edgeGeometry[ed.id]!.pillWidth / 2"
                       y="-10"
@@ -676,7 +659,7 @@ onMounted(loadGraph);
                       class="edge-label"
                       :class="{ 'edge-label-active': selectedEdgeId === ed.id || hoveredEdgeId === ed.id }"
                     >
-                      {{ edgeText(ed) }}
+                      {{ visibleName(edgeText(ed)) }}
                     </text>
                   </g>
                 </template>
@@ -687,43 +670,25 @@ onMounted(loadGraph);
                 v-for="ent in entities"
                 :key="ent.id"
                 :transform="`translate(${positions[ent.id]?.x ?? 360}, ${positions[ent.id]?.y ?? 240})`"
-                class="node-group"
+                class="node-group" tabindex="0" role="button"
+                :aria-label="ent.canonicalName + ', ' + entityTypeLabel(ent.entityType)"
+                @keydown.enter.prevent="clearEdgeSelection(); selectedId = ent.id"
+                @keydown.space.prevent="clearEdgeSelection(); selectedId = ent.id"
+                @focus="hoveredNodeId=ent.id" @blur="hoveredNodeId=null"
                 :class="{ 'is-dimmed': isNodeDimmed(ent.id) }"
                 @pointerenter="hoveredNodeId = ent.id"
                 @pointerleave="hoveredNodeId = null"
                 @pointerdown.stop="draggingId = ent.id; clearEdgeSelection(); selectedId = ent.id"
                 @click.stop="clearEdgeSelection(); selectedId = ent.id"
               >
-                <!-- Animated pulse halo on selected or Owner hub -->
-                <circle
-                  v-if="selectedId === ent.id || ent.canonicalName === 'Owner'"
-                  :r="nodeRadius(ent) + 7"
-                  fill="none"
-                  :stroke="TYPE_STYLES[ent.entityType].from"
-                  stroke-opacity="0.45"
-                  stroke-width="1.5"
-                  :class="{ 'pulse-ring': selectedId === ent.id }"
-                />
-                <!-- Ambient glow backdrop -->
-                <circle
-                  :r="nodeRadius(ent) + 2"
-                  :fill="TYPE_STYLES[ent.entityType].glow"
-                  opacity="0.45"
-                />
-                <!-- Core sphere -->
-                <circle
-                  :r="nodeRadius(ent)"
-                  :fill="`url(#grad-${ent.entityType})`"
-                  :stroke="selectedId === ent.id || hoveredNodeId === ent.id ? '#f8fafc' : 'rgba(255,255,255,0.45)'"
-                  :stroke-width="selectedId === ent.id ? 2.4 : 1.4"
-                  :filter="selectedId === ent.id || hoveredNodeId === ent.id ? 'url(#node-glow)' : undefined"
-                />
-                <text y="3.5" text-anchor="middle" class="node-type-abbr">
-                  {{ ent.entityType.slice(0, 3).toUpperCase() }}
+                <title>{{ ent.canonicalName }} · {{ entityTypeLabel(ent.entityType) }}</title>
+                <circle v-if="selectedId === ent.id || ent.id === hoveredNodeId" :r="nodeRadius(ent)+6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6" />
+                <circle :r="nodeRadius(ent)" :fill="TYPE_STYLES[ent.entityType].ink" stroke="var(--bg-surface)" stroke-width="2" />
+                <text v-if="nodeRadius(ent)>13" y="3.5" text-anchor="middle" class="node-type-abbr">
+                  {{ locale === 'zh' ? entityTypeLabel(ent.entityType).slice(0,1) : ent.entityType.slice(0,3).toUpperCase() }}
                 </text>
-                <!-- Crisp label below node -->
-                <text :y="nodeRadius(ent) + 17" text-anchor="middle" class="node-label">
-                  {{ ent.canonicalName }}
+                <text v-if="labelVisible(ent.id)" :y="nodeRadius(ent)+19" text-anchor="middle" class="node-label">
+                  {{ visibleName(ent.canonicalName) }}
                 </text>
               </g>
             </g>
@@ -733,12 +698,20 @@ onMounted(loadGraph);
               x="360"
               y="240"
               text-anchor="middle"
-              fill="#94a3b8"
-              font-size="13"
+              fill="var(--ink-muted)"
+              font-size="17"
             >
-              对话提取人物、地点、项目或目标后，记忆星图将自动生长。
+              {{ graphLoading ? tx('正在载入…','Loading…') : tx('暂无节点，请调整筛选或添加实体。','No nodes. Try a filter or add an entity.') }}
             </text>
           </svg>
+        </div>
+        <div class="canvas-caption">
+          <span class="muted">{{ tx('拖动平移或移动节点，选择连线查看证据。','Drag to pan or move nodes. Select a link to see evidence.') }}</span>
+          <select v-if="entities.length" class="select" :value="nodeSelection?.id || ''"
+            :aria-label="tx('定位节点','Inspect node')" @change="clearEdgeSelection(); selectedId = ($event.target as HTMLSelectElement).value || null">
+            <option value="">{{ tx('选择节点','Select node') }}</option>
+            <option v-for="e in entities" :value="e.id" :key="e.id">{{ e.canonicalName }}</option>
+          </select>
         </div>
       </div>
 
@@ -832,11 +805,11 @@ onMounted(loadGraph);
           <div class="panel-header"><span class="panel-title">{{ tx('节点详情与多跳关联', 'Node Detail & Multi-Hop Links') }}</span></div>
           <div class="panel-body">
             <div v-if="!selectedEntity" style="color: var(--ink-muted); font-size: 12px">
-              {{ tx('点击左侧节点或连线查看详情与原话证据。', 'Click any node or edge on the canvas to inspect provenance.') }}
+              {{ tx('选择节点或连线查看详情与原话证据。', 'Click any node or edge on the canvas to inspect provenance.') }}
             </div>
             <div v-else style="display: flex; flex-direction: column; gap: 10px">
               <div>
-                <span class="chip chip-stmt">{{ selectedEntity.entityType }} · {{ locale === 'en' ? TYPE_STYLES[selectedEntity.entityType].enTag : TYPE_STYLES[selectedEntity.entityType].tag }}</span>
+                <span class="chip chip-stmt">{{ entityTypeLabel(selectedEntity.entityType) }}</span>
                 <h3 style="margin: 6px 0 2px; font-size: 15px">{{ selectedEntity.canonicalName }}</h3>
                 <div v-if="selectedEntity.aliases?.length" class="mono" style="font-size: 11px; color: var(--ink-muted); margin-bottom: 4px">
                   {{ tx('别名：', 'Aliases: ') }}{{ selectedEntity.aliases.join(' / ') }}
@@ -894,104 +867,54 @@ onMounted(loadGraph);
         </div>
 
         <!-- Quick Add -->
-        <div class="panel">
-          <div class="panel-header"><span class="panel-title">{{ tx('手动补充实体与关系', 'Add Entity or Relation') }}</span></div>
+        <details class="panel" :open="!entities.length">
+          <summary class="add-summary">{{ tx('添加实体与关系', 'Add entity or relation') }}</summary>
           <div class="panel-body" style="display: flex; flex-direction: column; gap: 8px">
             <div style="display: flex; gap: 6px">
-              <select v-model="newType" class="select" style="width: 120px">
-                <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ locale === 'en' ? TYPE_STYLES[t].enTag : `${t} · ${TYPE_STYLES[t].tag}` }}</option>
+              <select v-model="newType" :aria-label="tx('实体类型','Entity type')" class="select" style="width: 120px">
+                <option v-for="t in ENTITY_TYPES" :key="t" :value="t">{{ entityTypeLabel(t) }}</option>
               </select>
-              <input v-model="newName" class="input" :placeholder="tx('实体名（如 星桥）', 'Entity name (e.g. Starbridge)')" />
+              <input v-model="newName" :aria-label="tx('实体名称','Entity name')" class="input" :placeholder="tx('实体名（如 星桥）', 'Entity name (e.g. Starbridge)')" />
             </div>
-            <input v-model="newSummary" class="input" :placeholder="tx('简短说明（可选）', 'Short description (optional)')" />
-            <button class="btn btn-sm" @click="handleAddEntity"><Plus :size="12" /> {{ tx('添加节点', 'Add Node') }}</button>
+            <input v-model="newSummary" :aria-label="tx('实体说明','Summary')" class="input" :placeholder="tx('简短说明（可选）', 'Short description (optional)')" />
+            <button class="btn btn-sm" :disabled="!newName.trim()" @click="handleAddEntity"><Plus :size="12" /> {{ tx('添加节点', 'Add Node') }}</button>
 
             <hr style="border: 0; border-top: 1px solid var(--border-subtle); width: 100%; margin: 4px 0" />
 
-            <select v-model="edgeSrc" class="select">
+            <select v-model="edgeSrc" :aria-label="tx('起点实体','Source')" class="select">
               <option value="">{{ tx('起点实体…', 'Source entity…') }}</option>
               <option v-for="e in entities" :key="e.id" :value="e.id">{{ e.canonicalName }} ({{ e.entityType }})</option>
             </select>
-            <input v-model="edgeRel" class="input mono" :placeholder="tx('关系名（如 member_of）', 'Relation type (e.g. member_of)')" />
-            <select v-model="edgeDst" class="select">
+            <input v-model="edgeRel" :aria-label="tx('关系名','Relation')" class="input mono" :placeholder="tx('关系名（如 member_of）', 'Relation type (e.g. member_of)')" />
+            <select v-model="edgeDst" :aria-label="tx('终点实体','Destination')" class="select">
               <option value="">{{ tx('终点实体…', 'Target entity…') }}</option>
               <option v-for="e in entities" :key="e.id" :value="e.id">{{ e.canonicalName }} ({{ e.entityType }})</option>
             </select>
-            <button class="btn btn-sm btn-primary" @click="handleAddEdge"><Plus :size="12" /> {{ tx('建立关系边', 'Create Edge') }}</button>
+            <button class="btn btn-sm btn-primary" :disabled="!edgeSrc || !edgeDst || !edgeRel.trim()" @click="handleAddEdge"><Plus :size="12" /> {{ tx('建立关系边', 'Create Edge') }}</button>
           </div>
-        </div>
+        </details>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.graph-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-.canvas-panel {
-  overflow: hidden;
-}
-
-.canvas-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-}
-
-.svg-wrap {
-  position: relative;
-  width: 100%;
-  background: radial-gradient(circle at 50% 45%, #111c33 0%, #090f1d 68%, #050811 100%);
-  overflow: hidden;
-}
-
-.canvas-controls {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  backdrop-filter: blur(8px);
-}
-
-.ctrl-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: #cbd5e1;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.ctrl-btn:hover {
-  background: rgba(56, 189, 248, 0.18);
-  color: #ffffff;
-}
-
-.ctrl-zoom {
-  font-size: 11px;
-  color: #94a3b8;
-  padding: 0 4px;
-}
-
+.atlas { --link-ink:color-mix(in srgb,var(--accent) 75%,var(--ink-muted)) }
+.graph-tools .select { width:auto; max-width:100% }
+.find-form { flex:1 1 240px; max-width:430px }
+.find-form .btn { flex:none }
+.graph-layout { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(320px,1fr); gap:18px; align-items:start }
+.graph-layout > div { min-width:0 }
+.canvas-panel { overflow:hidden; position:sticky; top:16px }
+.svg-wrap { position:relative; width:100%; background:var(--bg-canvas) }
+.canvas-controls { display:flex; align-items:center; justify-content:flex-end; gap:4px; padding:8px 12px 0 }
+.ctrl-btn { display:inline-flex; align-items:center; justify-content:center; width:35px; height:35px; border:0; background:transparent; color:var(--ink-secondary); border-radius:7px }
+.ctrl-btn:hover { background:var(--bg-hover); color:var(--accent) }
+.ctrl-zoom { font-size:12px; color:var(--ink-secondary); padding:0 4px }
+.canvas-caption { display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:12px 18px; border-top:1px solid var(--border-subtle) }
+.canvas-caption .select { width:auto; max-width:min(100%,210px) }
+.add-summary { font-size:14px; font-weight:600; padding:16px 20px; color:var(--accent) }
+.add-summary + div { padding-top:0 }
 .graph-svg {
   width: 100%;
   height: auto;
@@ -1019,82 +942,19 @@ onMounted(loadGraph);
   opacity: 0.22;
 }
 
-.node-label {
-  font-size: 12px;
-  font-weight: 600;
-  fill: #e2e8f0;
-  paint-order: stroke;
-  stroke: rgba(9, 15, 29, 0.85);
-  stroke-width: 3px;
-  stroke-linejoin: round;
-}
-
-.node-type-abbr {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  fill: #ffffff;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.edge-pill {
-  fill: rgba(15, 23, 42, 0.84);
-  stroke: rgba(148, 163, 184, 0.28);
-  stroke-width: 1;
-}
-
-.edge-pill-active {
-  fill: rgba(30, 58, 138, 0.92);
-  stroke: #60a5fa;
-  stroke-width: 1.2;
-}
-
-.edge-label {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  fill: #cbd5e1;
-}
-
-.edge-label-active {
-  fill: #ffffff;
-  font-weight: 700;
-}
-
-.edge-flow {
-  stroke-dasharray: 7 4;
-  animation: dash-flow 1.4s linear infinite;
-}
-
-.pulse-ring {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: ring-pulse 2.4s ease-in-out infinite;
-}
-
-@keyframes dash-flow {
-  from {
-    stroke-dashoffset: 22;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes ring-pulse {
-  0%, 100% {
-    opacity: 0.6;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.15;
-    transform: scale(1.16);
-  }
-}
-
+.node-group:focus-visible, .edge-group:focus-visible { outline:2px dashed var(--accent) }
+.node-label { font-size:15px; font-weight:600; fill:var(--ink-primary); paint-order:stroke; stroke:var(--bg-canvas); stroke-width:5px; stroke-linejoin:round }
+.node-type-abbr { font-size:10px; fill:white; font-weight:600 }
+:lang(zh-CN) .node-type-abbr { font-size:12px }
+.edge-pill { fill:var(--bg-surface); stroke:var(--border-strong); stroke-width:1 }
+.edge-pill-active { fill:var(--accent-soft); stroke:var(--accent) }
+.edge-label { font:11px var(--font-mono); fill:var(--ink-secondary) }
+.edge-label-active { fill:var(--accent); font-weight:700 }
 .legend-strip {
   display: flex;
+  flex-wrap:wrap;
   gap: 10px;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .sub-label {
@@ -1160,9 +1020,15 @@ onMounted(loadGraph);
   background: var(--bg-recessed);
 }
 
-@media (max-width: 960px) {
-  .graph-layout {
-    grid-template-columns: 1fr;
-  }
+@media (max-width: 1080px) {
+  .graph-layout { grid-template-columns:minmax(0,1fr) }
+  .canvas-panel { position:static }
+}
+@media (max-width:600px) {
+  .graph-tools .select { flex:1 1 42% }
+  .find-form { flex:1 0 100% }
+  .node-label { font-size:21px }
+  .edge-label { font-size:13px }
+  .ctrl-btn { width:40px; height:40px }
 }
 </style>
