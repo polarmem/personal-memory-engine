@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import {
+  project, scatter, routeEdges, placeNames, unproject, limit, upright, centre,
+  type Glyph, type Vertex, type MapMode,
+} from '../utils/graphScene';
+import { ArrowRight, UserRound, FolderOpen, BookOpen, Flag, MapPin, CalendarDays, Building2, Rotate3D, Move } from 'lucide-vue-next';
 import { Check, Clock, Maximize2, Plus, RefreshCw, Sparkles, X, ZoomIn, ZoomOut } from 'lucide-vue-next';
 import type {
   EdgeLifecycleState,
@@ -15,6 +20,11 @@ import { useI18n } from '../utils/i18n';
 
 const { locale, tx } = useI18n();
 
+const icons = {
+  person: UserRound, project: FolderOpen, event: CalendarDays, knowledge: BookOpen,
+  goal: Flag, place: MapPin, organization: Building2, time: Clock,
+};
+
 const ENTITY_TYPES: GraphEntityType[] = [
   'person',
   'project',
@@ -28,8 +38,8 @@ const ENTITY_TYPES: GraphEntityType[] = [
 
 const STATE_OPTIONS = computed<Array<{ value: GraphOverviewState; label: string }>>(() => [
   { value: 'active', label: tx('仅生效中', 'Active only') },
-  { value: 'with_history', label: tx('生效 + 已结束历史', 'Active + Ended history') },
-  { value: 'pending_confirmation', label: tx('仅待确认', 'Pending confirmation') },
+  { value: 'with_history', label: tx('生效与已结束', 'Active + ended') },
+  { value: 'pending_confirmation', label: tx('仅待确认', 'Pending only') },
   { value: 'all', label: tx('全部可见状态', 'All visible states') },
 ]);
 
@@ -47,7 +57,6 @@ function entityTypeLabel(type: GraphEntityType) {
   return locale.value === 'en' ? TYPE_STYLES[type].enTag : TYPE_STYLES[type].tag;
 }
 const graphLoading = ref(false);
-const nodeSelection = computed(() => entities.value.find(e => e.id === selectedId.value));
 
 const entities = ref<GraphEntity[]>([]);
 const edges = ref<GraphEdge[]>([]);
@@ -106,54 +115,84 @@ const edgeSrc = ref('');
 const edgeDst = ref('');
 const edgeRel = ref('related_to');
 
-// Draggable node positions + Zoom/Pan viewport
-const positions = ref<Record<string, { x: number; y: number }>>({});
+// The same world drives both the perspective view and its planar projection.
+const mode = ref<MapMode>('3d');
+const camera = ref({ ...upright });
+const world = ref<Record<string, Vertex>>({});
 const draggingId = ref<string | null>(null);
 const panning = ref(false);
-const panStart = ref({ x: 0, y: 0, vx: 0, vy: 0 });
+const rotating = ref(false);
 const zoom = ref(1);
-const pan = ref({ x: 0, y: 0 });
-const svgRef = ref<SVGSVGElement | null>(null);
+const pan = ref({ x:0, y:0 });
+const svgRef = ref<SVGSVGElement>();
+const mapWidth = ref(720);
 let graphReqSeq = 0;
 let edgeReqSeq = 0;
-
-// Place the highest degree node at the centre if the owner isn't in this slice.
-// Each ring gets capacity proportional to its circumference, not a single
-// increasingly crowded orbit. Keep manual arrangements on a plain refresh.
-const graphScale = computed(() => Math.min(1, 4.6 / Math.sqrt(Math.max(entities.value.length, 1))));
-const dense = computed(() => entities.value.length > 24);
-const labelVisible = (id: string) => !dense.value || selectedId.value === id || hoveredNodeId.value === id || zoom.value >= 2.8;
-const visibleName = (name: string) => [...name].length > 14 ? [...name].slice(0,13).join('') + '…' : name;
+let observer: ResizeObserver | undefined;
+const mobile = computed(() => mapWidth.value < 490);
+const dense = computed(() => entities.value.length > 23);
+const labelSize = computed(() => limit((mobile.value ? 12 : 14) * 720 / mapWidth.value / zoom.value, 6, 23));
+const markerSize = computed(() => {
+  const density = limit(Math.sqrt(15 / Math.max(1,entities.value.length)), .36, 1);
+  return density * (mobile.value ? 1.14 : 1) / Math.pow(zoom.value,.55);
+});
+const nodeMap = computed(() => new Map(entities.value.map(n => [n.id,n])));
+const focusEdge = computed(() => {
+  const id = hoveredEdgeId.value ?? (!hoveredNodeId.value ? selectedEdgeId.value : null);
+  return id ? edges.value.find(edge => edge.id === id) : undefined;
+});
+const focusNode = computed(() => hoveredNodeId.value ? nodeMap.value.get(hoveredNodeId.value) : null);
+const glyphs = computed<Glyph[]>(() => {
+  const points = entities.value.map(ent => {
+    const p = project(world.value[ent.id] ?? { x:0,y:0,z:0 }, mode.value, camera.value);
+    const degree = degreeMap.value[ent.id] ?? 0;
+    const depth = limit(p.z/180,-1,1);
+    const owner = ent.canonicalName === 'Owner';
+    const radius = (owner ? 20 : 13 + Math.min(3,Math.sqrt(degree))) * (1+.24*depth) * markerSize.value;
+    const rank = (selectedId.value === ent.id ? 10000 : 0) + (owner ? 1000 : 0) + degree + .4*depth;
+    return { ...p, id:ent.id, name:ent.canonicalName, depth,radius,rank };
+  });
+  if (mode.value === '3d') points.sort((a,b) => a.z-b.z);
+  return points;
+});
+const visibleNodes = computed(() => glyphs.value.map(pt => ({ ...pt, ent:nodeMap.value.get(pt.id)! })));
+const depths = computed(() => new Map(glyphs.value.map(pt => [pt.id,pt.depth])));
+const edgeGeometry = computed(() => routeEdges(edges.value,glyphs.value));
+const readableNames = computed(() => {
+  const maxNames = (mobile.value ? 10 : dense.value ? 16 : 24) * zoom.value;
+  return placeNames(glyphs.value,Object.values(edgeGeometry.value),labelSize.value,Math.round(maxNames),zoom.value);
+});
+const axis = computed(() => [
+  { id:'x', x:18, y:0, z:0 }, { id:'y', x:0, y:-18, z:0 }, { id:'z', x:0,y:0,z:18 },
+].map(p => {
+  const q = project(p,mode.value,camera.value);
+  return { id:p.id, x:(q.x-centre.x)/1.48, y:q.y-centre.y, z:q.z };
+}).sort((a,b) => a.z-b.z));
+// Scatter a few stationary grains at different depths. No idle animation.
+const grains = Array.from({ length:86 }, (_,i) => ({
+  x:(i*239.9 + Math.sin(i*9)*31+720)%720,
+  y:(i*i*37.1 + Math.cos(i*9)*71+480)%480,
+  r: .55 + (i%8)*.095,
+}));
 function layoutNodes(list: GraphEntity[], forceReset = false) {
-  if (!forceReset && list.length === Object.keys(positions.value).length && list.every(x => positions.value[x.id])) return;
-  const sorted = list.slice().sort((a,b) => (degreeMap.value[b.id] ?? 0) - (degreeMap.value[a.id] ?? 0));
-  const hub = sorted.find(x => x.canonicalName === 'Owner') ?? sorted[0];
-  const next: Record<string, { x:number; y:number }> = {};
-  if (hub) next[hub.id] = { x:360, y:240 };
-  const others = sorted.filter(x => x.id !== hub?.id);
-  const rings = Math.max(1, Math.ceil((Math.sqrt(1 + others.length * .8) - 1) / 2));
-  let start = 0;
-  for (let ring = 1; ring <= rings; ring++) {
-    const end = Math.round(others.length * ring * (ring + 1) / (rings * (rings + 1)));
-    const r = ring/rings;
-    const n = end-start;
-    for (let i=0; i<n; i++) {
-      const rad = (i + (ring%2 === 0 ? .5 : 0)) * Math.PI*2/n - (n%2 ? Math.PI/2 : 0);
-      next[others[start + i]!.id] = { x:360 + Math.round(246*r*Math.cos(rad)), y:240 + Math.round(175*r*Math.sin(rad)) };
-    }
-    start = end;
-  }
-  positions.value = next;
-}
-
-function resetViewport() {
-  zoom.value = 1;
-  pan.value = { x: 0, y: 0 };
-}
-
-function autoArrange() {
-  layoutNodes(entities.value, true);
+  if (!forceReset && list.length === Object.keys(world.value).length && list.every(x => world.value[x.id])) return;
+  world.value = scatter(list,degreeMap.value);
   resetViewport();
+}
+function resetViewport() {
+  camera.value = { ...upright };
+  zoom.value = 1;
+  pan.value = { x:0,y:0 };
+}
+function changeMode(next: MapMode) {
+  if (mode.value === next) return;
+  mode.value = next;
+  hoveredEdgeId.value = null;
+  hoveredNodeId.value = null;
+  resetViewport();
+}
+function autoArrange() {
+  layoutNodes(entities.value,true);
 }
 
 function adjustZoom(delta: number) {
@@ -181,13 +220,15 @@ async function loadGraph() {
     links.value = res.links;
     memoryTitles.value = res.memoryTitles;
     truncated.value = Boolean(res.truncated);
+    hoveredNodeId.value = null;
+    hoveredEdgeId.value = null;
     layoutNodes(res.entities);
 
     if (selectedId.value && !res.entities.some((e) => e.id === selectedId.value)) {
       selectedId.value = null;
     }
     if (!selectedId.value && !selectedEdgeId.value && res.entities.length > 0) {
-      selectedId.value = res.entities[0]!.id;
+      selectedId.value = (res.entities.find(e => e.canonicalName === 'Owner') ?? res.entities[0]!).id;
     }
     if (selectedEdgeId.value && !res.edges.some((e) => e.id === selectedEdgeId.value)) {
       clearEdgeSelection();
@@ -315,35 +356,33 @@ const degreeMap = computed(() => {
   return map;
 });
 
-const activeFocusNode = computed(() => hoveredNodeId.value);
-const activeFocusEdge = computed(() => hoveredEdgeId.value);
-
-function isNodeDimmed(nodeId: string): boolean {
-  if (activeFocusEdge.value) {
-    const ed = edges.value.find((e) => e.id === activeFocusEdge.value);
-    return Boolean(ed && ed.srcEntityId !== nodeId && ed.dstEntityId !== nodeId);
+const adjacent = computed(() => {
+  const id = hoveredNodeId.value ?? selectedId.value;
+  const result = new Set([id]);
+  for (const ed of edges.value) {
+    if (ed.srcEntityId === id) result.add(ed.dstEntityId);
+    if (ed.dstEntityId === id) result.add(ed.srcEntityId);
   }
-  if (!activeFocusNode.value || activeFocusNode.value === nodeId) return false;
-  return !edges.value.some(
-    (e) =>
-      (e.srcEntityId === activeFocusNode.value && e.dstEntityId === nodeId) ||
-      (e.dstEntityId === activeFocusNode.value && e.srcEntityId === nodeId),
-  );
+  return result;
+});
+function nodeOpacity(g:Glyph) {
+  const ed = focusEdge.value;
+  if (ed) return g.id === ed.srcEntityId || g.id === ed.dstEntityId ? 1 : .33;
+  if (hoveredNodeId.value && !adjacent.value.has(g.id)) return .34;
+  if (selectedId.value === g.id || hoveredNodeId.value === g.id) return 1;
+  return (selectedId.value && !adjacent.value.has(g.id) ? .8 : 1) * (1 + .24 * Math.min(g.depth,0));
 }
-
-function isEdgeDimmed(ed: GraphEdge): boolean {
-  if (activeFocusEdge.value) return activeFocusEdge.value !== ed.id;
-  if (!activeFocusNode.value) return false;
-  return ed.srcEntityId !== activeFocusNode.value && ed.dstEntityId !== activeFocusNode.value;
-}
-
-function nodeRadius(ent: GraphEntity): number {
-  const base = ent.canonicalName === 'Owner' ? 23 : 17 + Math.min(6, (degreeMap.value[ent.id] ?? 0) * 1.4);
-  return Math.max(5, Math.round(base * graphScale.value)) + (selectedId.value === ent.id ? 3 : 0);
+function edgeOpacity(ed:GraphEdge) {
+  if (focusEdge.value) return focusEdge.value.id === ed.id ? 1 : .13;
+  const focus = hoveredNodeId.value ?? selectedId.value;
+  const related = ed.srcEntityId === focus || ed.dstEntityId === focus;
+  if (hoveredNodeId.value) return related ? .94 : .12;
+  const depth = ((depths.value.get(ed.srcEntityId) ?? 0)+(depths.value.get(ed.dstEntityId) ?? 0))/2;
+  return (ed.lifecycleState === 'active' ? .67 : .59) * (related || !focus ? 1 : .65) * (1 + depth*.31);
 }
 
 function entityName(id: string) {
-  return edgeEntityNames.value[id] ?? entities.value.find((e) => e.id === id)?.canonicalName ?? id;
+  return edgeEntityNames.value[id] ?? nodeMap.value.get(id)?.canonicalName ?? id;
 }
 
 function edgeStroke(state: EdgeLifecycleState, isHighlighted: boolean): string {
@@ -367,106 +406,81 @@ function edgeDash(state: EdgeLifecycleState): string | undefined {
   return undefined;
 }
 
-function edgeText(ed: GraphEdge): string {
-  const suffix =
-    ed.lifecycleState === 'ended'
-      ? tx(' · 已结束', ' · ended')
-      : ed.lifecycleState === 'pending_confirmation'
-        ? tx(' · 待确认', ' · pending')
-        : '';
-  return `${ed.relationType}${suffix}`;
+function relationLabel(ed:GraphEdge) {
+  return entityName(ed.srcEntityId)+' → '+entityName(ed.dstEntityId)+' · '+ed.relationType+' · '+tLifecycle(ed.lifecycleState);
+}
+function otherEndpoint(ed:GraphEdge) {
+  return ed.srcEntityId === selectedId.value ? ed.dstEntityId : ed.srcEntityId;
 }
 
-const edgeGeometry = computed(() => {
-  const groups = new Map<string, GraphEdge[]>();
-  for (const ed of edges.value) {
-    const key = [ed.srcEntityId, ed.dstEntityId].sort().join('::');
-    const list = groups.get(key) ?? [];
-    list.push(ed);
-    groups.set(key, list);
+let origin = { x:0, y:0, pan:pan.value, angle:camera.value, z:0 };
+function startPan(ev: PointerEvent, id?: string) {
+  if (!ev.isPrimary || ev.button !== 0) return;
+  if (id) {
+    clearEdgeSelection();
+    selectedId.value = id;
+    draggingId.value = id;
+  } else {
+    rotating.value = mode.value === '3d' && !ev.shiftKey;
+    panning.value = !rotating.value;
   }
-  const map: Record<string, { d: string; labelX: number; labelY: number; pillWidth: number }> = {};
-  for (const list of groups.values()) {
-    const count = list.length;
-    list.forEach((ed, idx) => {
-      const p1 = positions.value[ed.srcEntityId];
-      const p2 = positions.value[ed.dstEntityId];
-      if (!p1 || !p2) return;
-      const dx = p2.x - p1.x;
-      const dy = p2.y - p1.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const srcEnt = entities.value.find((e) => e.id === ed.srcEntityId);
-      const dstEnt = entities.value.find((e) => e.id === ed.dstEntityId);
-      const r1 = (srcEnt ? nodeRadius(srcEnt) : 18) + 4;
-      const r2 = (dstEnt ? nodeRadius(dstEnt) : 18) + 9;
-      const sx = p1.x + (dx / len) * r1;
-      const sy = p1.y + (dy / len) * r1;
-      const ex = p2.x - (dx / len) * r2;
-      const ey = p2.y - (dy / len) * r2;
-      const mx = (sx + ex) / 2;
-      const my = (sy + ey) / 2;
-      const label = visibleName(edgeText(ed));
-      const pillWidth = Math.max(54, [...label].reduce((n,c) => n + (c.charCodeAt(0)>255 ? 11 : 6.8), 18));
-
-      if (count === 1) {
-        map[ed.id] = { d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`, labelX: mx, labelY: my, pillWidth };
-        return;
-      }
-      const sign = ed.srcEntityId < ed.dstEntityId ? 1 : -1;
-      const nx = (-dy / len) * sign;
-      const ny = (dx / len) * sign;
-      const offset = (idx - (count - 1) / 2) * 56;
-      const cx = mx + nx * offset;
-      const cy = my + ny * offset;
-      const lx = 0.25 * sx + 0.5 * cx + 0.25 * ex;
-      const ly = 0.25 * sy + 0.5 * cy + 0.25 * ey;
-      map[ed.id] = {
-        d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
-        labelX: lx,
-        labelY: ly,
-        pillWidth,
-      };
-    });
-  }
-  return map;
-});
-
-function startPan(ev: PointerEvent) {
-  if (draggingId.value) return;
-  panning.value = true;
-  panStart.value = { x: ev.clientX, y: ev.clientY, vx: pan.value.x, vy: pan.value.y };
+  origin = {
+    x:ev.clientX, y:ev.clientY, pan:pan.value, angle:camera.value,
+    z:glyphs.value.find(g => g.id === id)?.z ?? 0,
+  };
+  svgRef.value?.setPointerCapture?.(ev.pointerId);
 }
-
+let frame = 0;
+let lastMovement: PointerEvent | undefined;
 function onPointerMove(ev: PointerEvent) {
-  if (!svgRef.value) return;
-  const rect = svgRef.value.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return;
-
-  if (draggingId.value) {
-    const rawX = ((ev.clientX - rect.left) / rect.width) * 720;
-    const rawY = ((ev.clientY - rect.top) / rect.height) * 480;
-    const x = (rawX - 360 - pan.value.x) / zoom.value + 360;
-    const y = (rawY - 240 - pan.value.y) / zoom.value + 240;
-    positions.value[draggingId.value] = {
-      x: Math.max(-180, Math.min(900, Math.round(x))),
-      y: Math.max(-120, Math.min(600, Math.round(y))),
-    };
-    return;
-  }
-
-  if (panning.value) {
-    const dx = ((ev.clientX - panStart.value.x) / rect.width) * 720;
-    const dy = ((ev.clientY - panStart.value.y) / rect.height) * 480;
-    pan.value = {
-      x: Math.round(panStart.value.vx + dx),
-      y: Math.round(panStart.value.vy + dy),
-    };
-  }
+  if (!svgRef.value || !(draggingId.value || rotating.value || panning.value)) return;
+  lastMovement = ev;
+  if (frame) return;
+  frame = requestAnimationFrame(flushMovement);
 }
-
+function flushMovement() {
+    frame = 0;
+    const ev = lastMovement;
+    lastMovement = undefined;
+    if (!ev || !svgRef.value) return;
+    const rect = svgRef.value.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dx = (ev.clientX-origin.x) * 720/rect.width;
+    const dy = (ev.clientY-origin.y) * 480/rect.height;
+    const id = draggingId.value;
+    if (id) {
+      const x = centre.x + ((ev.clientX-rect.left) * 720/rect.width - centre.x - pan.value.x) / zoom.value;
+      const y = centre.y + ((ev.clientY-rect.top) * 480/rect.height - centre.y - pan.value.y) / zoom.value;
+      const p = unproject({ x:limit(x,-150,870), y:limit(y,-100,580), z:origin.z }, mode.value, camera.value);
+      if (mode.value === '2d') p.z = world.value[id]?.z ?? 0;
+      world.value[id] = p;
+    } else if (rotating.value) {
+      camera.value = { yaw:origin.angle.yaw+dx*.0075, pitch:origin.angle.pitch-dy*.0075 };
+    } else if (panning.value) {
+      pan.value = { x:origin.pan.x+dx, y:origin.pan.y+dy };
+    }
+}
 function stopDrag() {
+  // Finish short flicks even when the pointer is released before the next frame.
+  if (frame) cancelAnimationFrame(frame);
+  flushMovement();
   draggingId.value = null;
+  rotating.value = false;
   panning.value = false;
+}
+function onMapKey(ev:KeyboardEvent) {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const dx = Number(ev.key === 'ArrowRight')-Number(ev.key === 'ArrowLeft');
+  const dy = Number(ev.key === 'ArrowDown')-Number(ev.key === 'ArrowUp');
+  if (dx || dy) {
+    if (mode.value === '3d' && !ev.shiftKey) {
+      camera.value = { yaw:camera.value.yaw + dx*.16, pitch:camera.value.pitch - dy*.16 };
+    } else pan.value = { x:pan.value.x+dx*30, y:pan.value.y+dy*30 };
+  } else if (ev.key === 'Home') resetViewport();
+  else if (ev.key === '=' || ev.key === '+') adjustZoom(.18);
+  else if (ev.key === '-') adjustZoom(-.18);
+  else return;
+  ev.preventDefault();
 }
 
 async function handleAddEntity() {
@@ -501,7 +515,17 @@ async function handleAddEdge() {
   }
 }
 
-onMounted(loadGraph);
+onMounted(() => {
+  observer = new ResizeObserver(([entry]) => {
+    if (entry?.contentRect.width) mapWidth.value = entry.contentRect.width;
+  });
+  if (svgRef.value) observer.observe(svgRef.value);
+  void loadGraph();
+});
+onUnmounted(() => {
+  observer?.disconnect();
+  cancelAnimationFrame(frame);
+});
 </script>
 
 <template>
@@ -537,46 +561,43 @@ onMounted(loadGraph);
       <!-- Interactive Neural Constellation Canvas -->
       <div class="panel canvas-panel">
         <div class="panel-header canvas-header">
-          <span class="panel-title">{{ tx('关系地图','Map of relationships') }}</span>
-          <span class="legend-strip mono">
-            <span style="color: var(--link-ink)">━━ {{ tx('生效', 'Active') }}</span>
-            <span style="color: var(--ink-muted)">╌╌ {{ tx('已结束', 'Ended') }}</span>
-            <span style="color: var(--infer-fg)">╌╌ {{ tx('待确认', 'Pending') }}</span>
-          </span>
-        </div>
-        <div class="svg-wrap">
-          <!-- Floating glass zoom controls -->
-          <div class="canvas-controls">
-            <button type="button" class="ctrl-btn" :aria-label="tx('放大','Zoom in')" @click="adjustZoom(0.18)">
-              <ZoomIn :size="14" />
+          <div class="graph-mode" role="group" :aria-label="tx('投影模式','Projection')">
+            <button v-for="m in (['3d', '2d'] as const)" :key="m" :data-mode="m" :aria-pressed="mode === m" @click="changeMode(m)">
+              <Rotate3D v-if="m === '3d'" :size="15"/><Move v-else :size="14"/>{{ m.toUpperCase() }}
             </button>
-            <button type="button" class="ctrl-btn" :aria-label="tx('缩小','Zoom out')" @click="adjustZoom(-0.18)">
-              <ZoomOut :size="14" />
-            </button>
-            <button type="button" class="ctrl-btn" :aria-label="tx('复位视角','Reset zoom')" @click="resetViewport">
-              <Maximize2 :size="14" />
-            </button>
-            <span class="ctrl-zoom mono">{{ Math.round(zoom * 100) }}%</span>
           </div>
-
+          <div class="canvas-controls">
+            <button type="button" class="ctrl-btn" :title="tx('缩小','Zoom out')" :aria-label="tx('缩小','Zoom out')" @click="adjustZoom(-0.18)"><ZoomOut :size="16" /></button>
+            <span class="ctrl-zoom mono">{{ Math.round(zoom * 100) }}%</span>
+            <button type="button" class="ctrl-btn" :title="tx('放大','Zoom in')" :aria-label="tx('放大','Zoom in')" @click="adjustZoom(0.18)"><ZoomIn :size="16" /></button>
+            <button type="button" class="ctrl-btn ctrl-reset" :title="tx('复位视角','Reset view')" :aria-label="tx('复位视角','Reset zoom')" @click="resetViewport"><Maximize2 :size="16" /></button>
+          </div>
+        </div>
+        <div class="svg-wrap" :class="{ perspective: mode === '3d' }">
           <svg
             ref="svgRef"
             viewBox="0 0 720 480"
             class="graph-svg"
-            :class="{ 'is-panning': panning }"
+            :class="{ 'is-panning': panning || rotating }"
+            :data-mode="mode" tabindex="0" role="group"
+            :aria-label="mode === '3d' ? tx('三维关系图。方向键旋转，Shift 加方向键平移，Home 复位。','3D map. Arrows rotate, Shift + arrows pan. Home resets.') : tx('平面关系图。方向键平移，Home 复位。','2D map. Arrows pan. Home resets.')"
+            @keydown="onMapKey"
             @wheel="onWheel"
-            @pointerdown="startPan"
+            @pointerdown="startPan($event)"
             @pointermove="onPointerMove"
             @pointerup="stopDrag"
             @pointercancel="stopDrag"
-            @pointerleave="stopDrag"
+            @lostpointercapture="stopDrag"
           >
             <defs>
-              <!-- Subtle starfield dot grid -->
               <pattern id="kg-dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-                <circle cx="12" cy="12" r="0.9" fill="rgba(148, 163, 184, 0.18)" />
+                <circle cx="12" cy="12" r=".8" fill="var(--border-strong)" opacity=".55"/>
               </pattern>
-
+              <radialGradient id="node-light" cx=".32" cy=".22" r=".8">
+                <stop offset="0" stop-color="white" stop-opacity=".24"/>
+                <stop offset=".61" stop-color="white" stop-opacity=".04"/>
+                <stop offset="1" stop-color="#102826" stop-opacity=".16"/>
+              </radialGradient>
               <!-- Directional arrowheads -->
               <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--link-ink)" />
@@ -592,107 +613,75 @@ onMounted(loadGraph);
               </marker>
             </defs>
 
-            <!-- Background layers -->
-            <rect width="720" height="480" fill="url(#kg-dot-grid)" />
-
-
-            <!-- Subtle orbital guide rings -->
-            <g :transform="`translate(${360 + pan.x}, ${240 + pan.y}) scale(${zoom}) translate(-360, -240)`">
-              <ellipse v-for="r in [0.5,1]" :key="r" cx="360" cy="240" :rx="246*r" :ry="175*r" fill="none" stroke="var(--border-strong)" stroke-dasharray="2 6" />
-
+            <rect v-if="mode==='2d'" width="720" height="480" fill="url(#kg-dot-grid)" />
+            <g v-else class="grains" aria-hidden="true">
+              <circle v-for="(g,i) in grains" :key="i" :cx="g.x" :cy="g.y" :r="g.r"/>
+            </g>
+            <g :transform="`translate(${360+pan.x}, ${240+pan.y}) scale(${zoom}) translate(-360, -240)`">
               <!-- Edges -->
               <g
                 v-for="ed in edges"
                 :key="ed.id"
                 class="edge-group" role="button" tabindex="0"
-                :aria-label="entityName(ed.srcEntityId) + ' ' + edgeText(ed) + ' ' + entityName(ed.dstEntityId)"
+                :data-id="ed.id" :aria-pressed="selectedEdgeId === ed.id"
+                :aria-label="relationLabel(ed)"
                 @keydown.enter.prevent="selectEdge(ed.id)" @keydown.space.prevent="selectEdge(ed.id)"
                 @focus="hoveredEdgeId=ed.id" @blur="hoveredEdgeId=null"
-                :class="{ 'is-dimmed': isEdgeDimmed(ed) }"
+                :opacity="edgeOpacity(ed)"
                 @pointerenter="hoveredEdgeId = ed.id"
                 @pointerleave="hoveredEdgeId = null"
                 @pointerdown.stop
                 @click.stop="selectEdge(ed.id)"
               >
                 <template v-if="edgeGeometry[ed.id]">
-                  <!-- Wide transparent hit area -->
-                  <path
-                    :d="edgeGeometry[ed.id]!.d"
-                    fill="none"
-                    stroke="transparent"
-                    stroke-width="18"
-                  />
-                  <!-- Soft halo for selected/hovered edge -->
-                  <path
-                    v-if="selectedEdgeId === ed.id || hoveredEdgeId === ed.id"
-                    :d="edgeGeometry[ed.id]!.d"
-                    fill="none"
-                    stroke="var(--focus-ring)"
-                    stroke-width="7"
-                    stroke-linecap="round"
-                  />
-                  <!-- Main edge path -->
-                  <path
-                    :d="edgeGeometry[ed.id]!.d"
-                    fill="none"
-                    :stroke="edgeStroke(ed.lifecycleState, selectedEdgeId === ed.id || hoveredEdgeId === ed.id)"
+                  <path :d="edgeGeometry[ed.id]!.d" fill="none" stroke="transparent" stroke-width="14" vector-effect="non-scaling-stroke" />
+                  <path v-if="focusEdge?.id === ed.id" :d="edgeGeometry[ed.id]!.d" fill="none" stroke="var(--focus-ring)" stroke-width="7" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                  <path :d="edgeGeometry[ed.id]!.d" fill="none"
+                    :stroke="edgeStroke(ed.lifecycleState, focusEdge?.id === ed.id)"
                     :stroke-dasharray="edgeDash(ed.lifecycleState)"
-                    :stroke-width="selectedEdgeId === ed.id || hoveredEdgeId === ed.id ? 2.4 : 1.5"
-                    :marker-end="edgeMarker(ed.lifecycleState, selectedEdgeId === ed.id || hoveredEdgeId === ed.id)"
-                    stroke-linecap="round"
-                    :class="{ 'edge-flow': ed.lifecycleState === 'active' && (selectedEdgeId === ed.id || hoveredEdgeId === ed.id || selectedId === ed.srcEntityId || selectedId === ed.dstEntityId) }"
-                  />
-                  <!-- Frosted pill badge for edge label -->
-                  <g v-if="edges.length <= 12 || hoveredEdgeId === ed.id || selectedEdgeId === ed.id" :transform="`translate(${edgeGeometry[ed.id]!.labelX}, ${edgeGeometry[ed.id]!.labelY})`">
-                    <rect
-                      :x="-edgeGeometry[ed.id]!.pillWidth / 2"
-                      y="-10"
-                      :width="edgeGeometry[ed.id]!.pillWidth"
-                      height="18"
-                      rx="9"
-                      class="edge-pill"
-                      :class="{ 'edge-pill-active': selectedEdgeId === ed.id || hoveredEdgeId === ed.id }"
-                    />
-                    <text
-                      y="2.5"
-                      text-anchor="middle"
-                      class="edge-label"
-                      :class="{ 'edge-label-active': selectedEdgeId === ed.id || hoveredEdgeId === ed.id }"
-                    >
-                      {{ visibleName(edgeText(ed)) }}
-                    </text>
-                  </g>
+                    :stroke-width="focusEdge?.id === ed.id ? 2.1 : dense ? 1.05 : 1.3"
+                    :marker-end="edgeMarker(ed.lifecycleState, focusEdge?.id === ed.id)"
+                    vector-effect="non-scaling-stroke" stroke-linecap="round" />
                 </template>
               </g>
 
-              <!-- Nodes -->
-              <g
-                v-for="ent in entities"
-                :key="ent.id"
-                :transform="`translate(${positions[ent.id]?.x ?? 360}, ${positions[ent.id]?.y ?? 240})`"
-                class="node-group" tabindex="0" role="button"
-                :aria-label="ent.canonicalName + ', ' + entityTypeLabel(ent.entityType)"
-                @keydown.enter.prevent="clearEdgeSelection(); selectedId = ent.id"
-                @keydown.space.prevent="clearEdgeSelection(); selectedId = ent.id"
-                @focus="hoveredNodeId=ent.id" @blur="hoveredNodeId=null"
-                :class="{ 'is-dimmed': isNodeDimmed(ent.id) }"
-                @pointerenter="hoveredNodeId = ent.id"
-                @pointerleave="hoveredNodeId = null"
-                @pointerdown.stop="draggingId = ent.id; clearEdgeSelection(); selectedId = ent.id"
-                @click.stop="clearEdgeSelection(); selectedId = ent.id"
+              <!-- Back to front, without changing the semantic node IDs. -->
+              <g v-for="p in visibleNodes" :key="p.id"
+                :transform="`translate(${p.x}, ${p.y})`" :data-id="p.id"
+                class="node-group" tabindex="0" role="button" :aria-pressed="selectedId === p.id"
+                :style="{ '--tone':TYPE_STYLES[p.ent.entityType].ink }"
+                :class="{ chosen:selectedId === p.id, lit:hoveredNodeId === p.id || focusEdge?.srcEntityId === p.id || focusEdge?.dstEntityId === p.id }"
+                :opacity="nodeOpacity(p)"
+                :aria-label="p.name + ', ' + entityTypeLabel(p.ent.entityType)"
+                @keydown.enter.prevent="clearEdgeSelection(); selectedId = p.id"
+                @keydown.space.prevent="clearEdgeSelection(); selectedId = p.id"
+                @focus="hoveredNodeId=p.id" @blur="hoveredNodeId=null"
+                @pointerenter="hoveredNodeId=p.id"
+                @pointerleave="hoveredNodeId=null"
+                @pointerdown.stop="startPan($event,p.id)"
+                @click.stop="clearEdgeSelection(); selectedId=p.id"
               >
-                <title>{{ ent.canonicalName }} · {{ entityTypeLabel(ent.entityType) }}</title>
-                <circle v-if="selectedId === ent.id || ent.id === hoveredNodeId" :r="nodeRadius(ent)+6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6" />
-                <circle :r="nodeRadius(ent)" :fill="TYPE_STYLES[ent.entityType].ink" stroke="var(--bg-surface)" stroke-width="2" />
-                <text v-if="nodeRadius(ent)>13" y="3.5" text-anchor="middle" class="node-type-abbr">
-                  {{ locale === 'zh' ? entityTypeLabel(ent.entityType).slice(0,1) : ent.entityType.slice(0,3).toUpperCase() }}
-                </text>
-                <text v-if="labelVisible(ent.id)" :y="nodeRadius(ent)+19" text-anchor="middle" class="node-label">
-                  {{ visibleName(ent.canonicalName) }}
+                <circle :r="Math.max(p.radius+4, (mobile ? 22 : 13)/zoom)" fill="transparent"/>
+                <circle class="node-halo" :r="p.radius + 4/Math.sqrt(zoom)" />
+                <circle class="node-core" :r="p.radius" />
+                <circle v-if="mode === '3d'" :r="p.radius" fill="url(#node-light)" />
+                <component v-if="p.radius*zoom >= 11" :is="icons[p.ent.entityType]" class="node-icon"
+                  :size="p.radius*1.08" :x="-p.radius*.54" :y="-p.radius*.54" />
+                <circle v-else :r="p.radius*.43" class="node-dot" />
+                <text v-if="readableNames[p.id]" text-anchor="middle" class="node-label"
+                  :x="readableNames[p.id]!.x - p.x" :y="readableNames[p.id]!.y - p.y + labelSize*.35"
+                  :font-size="labelSize" :stroke-width="labelSize*.35">
+                  {{ readableNames[p.id]!.text }}
                 </text>
               </g>
             </g>
-
+            <g v-if="mode==='3d'" transform="translate(34 447)" aria-hidden="true" class="axis">
+              <g v-for="a in axis" :key="a.id" :opacity=".68+a.z*.014">
+                <line x1="0" y1="0" :x2="a.x" :y2="a.y" :stroke="a.id === 'z' ? 'var(--copper)' : 'var(--accent)'" stroke-width="1.35"/>
+                <circle :cx="a.x" :cy="a.y" r="2.5" :fill="a.id === 'z' ? 'var(--copper)' : 'var(--accent)'"/>
+              </g>
+              <circle cx="0" cy="0" r="3.2" fill="var(--ink-secondary)"/>
+            </g>
             <text
               v-if="entities.length === 0"
               x="360"
@@ -706,8 +695,28 @@ onMounted(loadGraph);
           </svg>
         </div>
         <div class="canvas-caption">
-          <span class="muted">{{ tx('拖动平移或移动节点，选择连线查看证据。','Drag to pan or move nodes. Select a link to see evidence.') }}</span>
-          <select v-if="entities.length" class="select" :value="nodeSelection?.id || ''"
+          <div class="relation-readout" aria-live="polite" aria-atomic="true">
+            <template v-if="focusEdge">
+              <div class="row"><b>{{ focusEdge.relationType }}</b><span class="chip" :class="LIFECYCLE_META[focusEdge.lifecycleState].chipClass">{{ tLifecycle(focusEdge.lifecycleState) }}</span></div>
+              <div class="direction" :title="relationLabel(focusEdge)">
+                <span>{{ entityName(focusEdge.srcEntityId) }}</span>
+                <ArrowRight :size="14"/><span>{{ entityName(focusEdge.dstEntityId) }}</span>
+              </div>
+            </template>
+            <template v-else-if="focusNode">
+              <div class="row"><b>{{ focusNode.canonicalName }}</b></div>
+              <div>{{ entityTypeLabel(focusNode.entityType) }} · {{ degreeMap[focusNode.id] ?? 0 }} {{ tx('条关系','links') }}</div>
+            </template>
+            <template v-else>
+              <div class="legend-strip">
+                <span>{{ tx('生效', 'Active') }}</span><span>{{ tx('已结束', 'Ended') }}</span><span>{{ tx('待确认', 'Pending') }}</span>
+              </div>
+              <span>{{ mode === '3d'
+                ? (mobile ? tx('拖动旋转，点连线查看证据','Drag to orbit. Tap a link for evidence.') : tx('拖动旋转 · Shift + 拖动平移 · 选择连线查看证据','Drag to orbit · Shift + drag to pan · Select a link for evidence'))
+                : tx('拖动平移或移动节点，选择连线查看证据','Drag to pan or move nodes. Select a link to see evidence.') }}</span>
+            </template>
+          </div>
+          <select v-if="entities.length" class="select" :value="selectedEntity?.id || ''"
             :aria-label="tx('定位节点','Inspect node')" @change="clearEdgeSelection(); selectedId = ($event.target as HTMLSelectElement).value || null">
             <option value="">{{ tx('选择节点','Select node') }}</option>
             <option v-for="e in entities" :value="e.id" :key="e.id">{{ e.canonicalName }}</option>
@@ -720,7 +729,7 @@ onMounted(loadGraph);
         <!-- Edge Detail & Evidence Timeline -->
         <div v-if="selectedEdgeId" class="panel">
           <div class="panel-header" style="display: flex; justify-content: space-between; align-items: center">
-            <span class="panel-title">{{ tx('关系详情与证据时间轴', 'Edge Detail & Evidence Timeline') }}</span>
+            <span class="panel-title">{{ tx('关系证据', 'Relationship evidence') }}</span>
             <button class="btn btn-sm" @click="clearEdgeSelection">{{ tx('关闭', 'Close') }}</button>
           </div>
           <div class="panel-body">
@@ -736,8 +745,9 @@ onMounted(loadGraph);
                 <span class="chip chip-neutral mono">conf {{ selectedEdgeDetail.confidence.toFixed(2) }}</span>
               </div>
 
-              <div class="mono" style="font-size: 13px; font-weight: 600">
-                {{ entityName(selectedEdgeDetail.srcEntityId) }} —[{{ selectedEdgeDetail.relationType }}]→ {{ entityName(selectedEdgeDetail.dstEntityId) }}
+              <div>
+                <strong>{{ entityName(selectedEdgeDetail.srcEntityId) }} → {{ entityName(selectedEdgeDetail.dstEntityId) }}</strong>
+                <p class="muted">{{ selectedEdgeDetail.relationType }}</p>
               </div>
 
               <div class="meta-grid mono">
@@ -802,7 +812,7 @@ onMounted(loadGraph);
 
         <!-- Node Detail -->
         <div v-else class="panel">
-          <div class="panel-header"><span class="panel-title">{{ tx('节点详情与多跳关联', 'Node Detail & Multi-Hop Links') }}</span></div>
+          <div class="panel-header"><span class="panel-title">{{ tx('节点详情', 'Node details') }}</span></div>
           <div class="panel-body">
             <div v-if="!selectedEntity" style="color: var(--ink-muted); font-size: 12px">
               {{ tx('选择节点或连线查看详情与原话证据。', 'Click any node or edge on the canvas to inspect provenance.') }}
@@ -810,8 +820,8 @@ onMounted(loadGraph);
             <div v-else style="display: flex; flex-direction: column; gap: 10px">
               <div>
                 <span class="chip chip-stmt">{{ entityTypeLabel(selectedEntity.entityType) }}</span>
-                <h3 style="margin: 6px 0 2px; font-size: 15px">{{ selectedEntity.canonicalName }}</h3>
-                <div v-if="selectedEntity.aliases?.length" class="mono" style="font-size: 11px; color: var(--ink-muted); margin-bottom: 4px">
+                <h3 class="entity-title">{{ selectedEntity.canonicalName }}</h3>
+                <div v-if="selectedEntity.aliases?.length" class="muted">
                   {{ tx('别名：', 'Aliases: ') }}{{ selectedEntity.aliases.join(' / ') }}
                 </div>
                 <div style="font-size: 12px; color: var(--ink-secondary)">
@@ -841,18 +851,16 @@ onMounted(loadGraph);
               </div>
 
               <div>
-                <div class="sub-label">{{ tx(`关联边 (${selectedEdges.length} · 点击查看证据)`, `CONNECTED EDGES (${selectedEdges.length} · CLICK FOR EVIDENCE)`) }}</div>
-                <button
-                  v-for="ed in selectedEdges"
-                  :key="ed.id"
-                  type="button"
-                  class="edge-list-btn mono"
-                  @click="selectEdge(ed.id)"
-                >
-                  <span>{{ entityName(ed.srcEntityId) }} —[{{ ed.relationType }}]→ {{ entityName(ed.dstEntityId) }}</span>
-                  <span class="chip" :class="LIFECYCLE_META[ed.lifecycleState].chipClass" style="font-size: 10px">
-                    {{ tLifecycle(ed.lifecycleState) }}
+                <div class="sub-label">{{ tx('相连关系','Relationships') }} · {{ selectedEdges.length }}</div>
+                <button v-for="ed in selectedEdges" :key="ed.id" type="button" class="edge-list-btn"
+                  :aria-label="relationLabel(ed)" @pointerenter="hoveredEdgeId = ed.id" @pointerleave="hoveredEdgeId = null"
+                  @focus="hoveredEdgeId = ed.id" @blur="hoveredEdgeId = null" @click="hoveredEdgeId=null; selectEdge(ed.id)">
+                  <ArrowRight :size="16" :class="{ inbound: ed.dstEntityId === selectedId }" />
+                  <span class="grow">
+                    <b>{{ entityName(otherEndpoint(ed)) }}</b>
+                    <small>{{ ed.relationType }}</small>
                   </span>
+                  <span class="chip" :class="LIFECYCLE_META[ed.lifecycleState].chipClass">{{ tLifecycle(ed.lifecycleState) }}</span>
                 </button>
               </div>
 
@@ -907,56 +915,53 @@ onMounted(loadGraph);
 .graph-layout > div { min-width:0 }
 .canvas-panel { overflow:hidden; position:sticky; top:16px }
 .svg-wrap { position:relative; width:100%; background:var(--bg-canvas) }
-.canvas-controls { display:flex; align-items:center; justify-content:flex-end; gap:4px; padding:8px 12px 0 }
-.ctrl-btn { display:inline-flex; align-items:center; justify-content:center; width:35px; height:35px; border:0; background:transparent; color:var(--ink-secondary); border-radius:7px }
-.ctrl-btn:hover { background:var(--bg-hover); color:var(--accent) }
-.ctrl-zoom { font-size:12px; color:var(--ink-secondary); padding:0 4px }
-.canvas-caption { display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:12px 18px; border-top:1px solid var(--border-subtle) }
-.canvas-caption .select { width:auto; max-width:min(100%,210px) }
+.canvas-header { padding:12px 16px }
+.canvas-controls,.graph-mode { display:flex; align-items:center; gap:3px }
+.graph-mode { padding:3px; background:var(--bg-recessed); border-radius:10px }
+.graph-mode button,.ctrl-btn {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0 10px;
+  min-height:32px; border:0; background:transparent; color:var(--ink-secondary);
+  font-size:13px; line-height:1; border-radius:7px;
+}
+.graph-mode button[aria-pressed=true] { background:var(--bg-surface); color:var(--accent); font-weight:650; box-shadow:0 1px 3px #0e2c2024 }
+.ctrl-btn { width:34px; padding:0 }
+.ctrl-btn:hover,.graph-mode button:hover { background:var(--bg-hover); color:var(--accent) }
+.ctrl-zoom { font-size:12px; width:38px; text-align:center; color:var(--ink-secondary) }
+.canvas-caption { padding:13px 18px; border-top:1px solid var(--border-subtle); display:flex; align-items:center; gap:14px; flex-wrap:wrap }
+.canvas-caption .select { width:auto; max-width:min(100%,166px); margin-left:auto }
+.relation-readout { flex:1 1 245px; min-width:0; font-size:12px; color:var(--ink-secondary); min-height:47px; display:flex; flex-direction:column; gap:4px; justify-content:center }
+.relation-readout b { color:var(--ink-primary); font-size:13.5px; font-weight:600 }
+.direction { display:flex; align-items:center; gap:6px }
+.direction span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.legend-strip { display:flex; align-items:center; gap:15px; color:var(--ink-primary) }
+.legend-strip > span { display:inline-flex; align-items:center; gap:6px }
+.legend-strip > span::before { content:''; width:16px; border-top:2px solid var(--link-ink) }
+.legend-strip > span:nth-child(2)::before { border-top:2px dashed var(--ink-muted) }
+.legend-strip > span:nth-child(3)::before { border-top:2px dotted var(--infer-fg) }
 .add-summary { font-size:14px; font-weight:600; padding:16px 20px; color:var(--accent) }
 .add-summary + div { padding-top:0 }
-.graph-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-  user-select: none;
-  touch-action: none;
-  cursor: grab;
+.svg-wrap { --map-bg:color-mix(in srgb,var(--bg-canvas) 60%,var(--bg-surface)) }
+.perspective {
+  background:radial-gradient(ellipse at 47% 45%,color-mix(in srgb,var(--accent-soft) 50%,var(--map-bg)),transparent 69%),
+    radial-gradient(ellipse at 95% 89%,color-mix(in srgb,var(--copper) 7%,var(--map-bg)),transparent 55%),var(--map-bg);
 }
-
-.graph-svg.is-panning {
-  cursor: grabbing;
-}
-
-.node-group {
-  cursor: pointer;
-  transition: opacity 0.2s ease;
-}
-
-.edge-group {
-  cursor: pointer;
-  transition: opacity 0.2s ease;
-}
-
-.is-dimmed {
-  opacity: 0.22;
-}
-
-.node-group:focus-visible, .edge-group:focus-visible { outline:2px dashed var(--accent) }
-.node-label { font-size:15px; font-weight:600; fill:var(--ink-primary); paint-order:stroke; stroke:var(--bg-canvas); stroke-width:5px; stroke-linejoin:round }
-.node-type-abbr { font-size:10px; fill:white; font-weight:600 }
-:lang(zh-CN) .node-type-abbr { font-size:12px }
-.edge-pill { fill:var(--bg-surface); stroke:var(--border-strong); stroke-width:1 }
-.edge-pill-active { fill:var(--accent-soft); stroke:var(--accent) }
-.edge-label { font:11px var(--font-mono); fill:var(--ink-secondary) }
-.edge-label-active { fill:var(--accent); font-weight:700 }
-.legend-strip {
-  display: flex;
-  flex-wrap:wrap;
-  gap: 10px;
-  font-size: 12px;
-}
-
+.grains { fill:var(--ink-muted); opacity:.23 }
+.axis,.grains,.node-icon { pointer-events:none }
+.graph-svg { width:100%; height:auto; display:block; user-select:none; touch-action:none; cursor:grab }
+.graph-svg:focus-visible { outline-offset:-3px }
+.graph-svg.is-panning { cursor:grabbing }
+.node-group,.edge-group { cursor:pointer; transition:opacity .16s }
+.node-group:focus-visible,.edge-group:focus-visible { outline:none }
+.node-group { --shade:color-mix(in srgb,var(--tone) 72%,var(--ink-primary)) }
+.node-halo { fill:transparent; stroke:transparent; pointer-events:none }
+.node-core { fill:var(--shade); stroke:var(--map-bg); stroke-width:1.5 }
+.node-dot,.node-icon { color:white; fill:currentColor }
+.node-icon { fill:none }
+.node-label { font-weight:530; fill:var(--ink-primary); paint-order:stroke; stroke:var(--map-bg); stroke-linejoin:round }
+.node-group:is(.lit,.chosen,:focus-visible) .node-halo { fill:var(--accent-soft); stroke:var(--accent); stroke-width:1.2; vector-effect:non-scaling-stroke }
+.node-group:is(.lit,.chosen,:focus-visible) .node-label { font-weight:700; fill:var(--accent-hover) }
+.node-group:focus-visible .node-halo { stroke-width:2; stroke-dasharray:3 3 }
+.entity-title { font-size:18px; line-height:1.45; margin:8px 0 4px }
 .sub-label {
   font-size: 11px;
   text-transform: uppercase;
@@ -999,27 +1004,14 @@ onMounted(loadGraph);
 }
 
 .edge-list-btn {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  padding: 6px 8px;
-  margin-bottom: 6px;
-  font-size: 11.5px;
-  color: var(--ink-primary);
-  cursor: pointer;
+  display:flex; align-items:center; gap:12px; width:100%; text-align:left; background:transparent;
+  border:none; border-top:1px solid var(--border-subtle); padding:10px 4px; color:var(--ink-primary); cursor:pointer;
 }
-
-.edge-list-btn:hover {
-  border-color: var(--accent);
-  background: var(--bg-recessed);
-}
-
+.edge-list-btn b { font-size:13.5px; line-height:1.5; font-weight:550 }
+.edge-list-btn small { display:block; line-height:1.45; margin-top:1px; font-size:12px; color:var(--ink-muted) }
+.edge-list-btn svg { color:var(--accent) }
+.edge-list-btn .inbound { transform:rotate(180deg) }
+.edge-list-btn:hover { background:var(--bg-recessed) }
 @media (max-width: 1080px) {
   .graph-layout { grid-template-columns:minmax(0,1fr) }
   .canvas-panel { position:static }
@@ -1027,8 +1019,14 @@ onMounted(loadGraph);
 @media (max-width:600px) {
   .graph-tools .select { flex:1 1 42% }
   .find-form { flex:1 0 100% }
-  .node-label { font-size:21px }
-  .edge-label { font-size:13px }
-  .ctrl-btn { width:40px; height:40px }
+  .canvas-header { padding:10px; gap:4px }
+  .ctrl-btn { width:30px; height:36px }
+  .canvas-controls { gap:0 }
+  .graph-mode button { padding:0 8px; min-height:34px }
+  .canvas-caption { padding:12px 14px; gap:10px }
+  .canvas-caption .select { margin:0; width:100%; max-width:100% }
+}
+@media(max-width:365px) {
+  .graph-mode svg { display:none }
 }
 </style>
