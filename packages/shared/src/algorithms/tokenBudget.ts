@@ -3,7 +3,7 @@
  * Guarantees strict adherence to `max_memory_tokens` while deduplicating near-identical items.
  */
 
-import { lexicalJaccardSimilarity } from './tokenizer.js';
+import { createLexicalComparator } from './tokenizer.js';
 
 const CJK_GLOBAL_REGEX = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/g;
 
@@ -56,6 +56,7 @@ export function packMemoriesWithinBudget<T extends PackableMemory>(
   const maxItems = Math.max(1, options.maxItems);
   const overhead = options.perItemFormattingOverhead ?? 14;
   const dupThreshold = options.duplicateJaccardThreshold ?? 0.78;
+  const similarity = createLexicalComparator();
 
   const selected: Array<T & { estimatedTokens: number }> = [];
   const excluded: PackedBudgetResult<T>['excluded'] = [];
@@ -76,7 +77,7 @@ export function packMemoriesWithinBudget<T extends PackableMemory>(
     const isDuplicate = selected.some(
       (kept) =>
         kept.category === item.category &&
-        lexicalJaccardSimilarity(kept.content, item.content) >= dupThreshold,
+        similarity(kept.content, item.content) >= dupThreshold,
     );
     if (isDuplicate) {
       excluded.push({

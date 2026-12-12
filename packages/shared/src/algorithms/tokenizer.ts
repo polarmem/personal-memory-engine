@@ -170,24 +170,37 @@ export function buildSafeFtsQuery(query: string, maxQueryTokens = 24): string {
 /**
  * Compute Jaccard similarity over normalized search tokens for fast near-duplicate detection.
  */
-export function lexicalJaccardSimilarity(a: string, b: string): number {
-  const setA = new Set(tokenizeForSearch(a, { dropStopwords: true, includeCjkUnigrams: false }));
-  const setB = new Set(tokenizeForSearch(b, { dropStopwords: true, includeCjkUnigrams: false }));
-
-  if (setA.size === 0 || setB.size === 0) {
-    const fallbackA = new Set(tokenizeForSearch(a, { dropStopwords: false, includeCjkUnigrams: true }));
-    const fallbackB = new Set(tokenizeForSearch(b, { dropStopwords: false, includeCjkUnigrams: true }));
-    if (fallbackA.size === 0 || fallbackB.size === 0) return 0;
-    let inter = 0;
-    for (const t of fallbackA) if (fallbackB.has(t)) inter++;
-    const union = fallbackA.size + fallbackB.size - inter;
-    return union === 0 ? 0 : inter / union;
-  }
-
+function jaccard(setA: ReadonlySet<string>, setB: ReadonlySet<string>): number {
+  if (setA.size > setB.size) return jaccard(setB, setA);
   let intersection = 0;
   for (const tok of setA) {
     if (setB.has(tok)) intersection++;
   }
   const union = setA.size + setB.size - intersection;
   return union === 0 ? 0 : intersection / union;
+}
+
+// Keep both tokenization modes scoped to a single retrieval or packing pass.
+export function createLexicalComparator() {
+  const primary = new Map<string, Set<string>>();
+  const fallback = new Map<string, Set<string>>();
+  function tokens(text: string, broad = false) {
+    const cache = broad ? fallback : primary;
+    let result = cache.get(text);
+    if (!result) {
+      result = new Set(tokenizeForSearch(text, { dropStopwords: !broad, includeCjkUnigrams: broad }));
+      cache.set(text, result);
+    }
+    return result;
+  }
+  return (a: string, b: string) => {
+    const left = tokens(a), right = tokens(b);
+    return left.size && right.size
+      ? jaccard(left, right)
+      : jaccard(tokens(a, true), tokens(b, true));
+  };
+}
+
+export function lexicalJaccardSimilarity(a: string, b: string): number {
+  return createLexicalComparator()(a, b);
 }

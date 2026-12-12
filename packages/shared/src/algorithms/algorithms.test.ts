@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildSafeFtsQuery,
+  createLexicalComparator,
   lexicalJaccardSimilarity,
   normalizeForFtsDocument,
   tokenizeForSearch,
@@ -27,6 +28,16 @@ import {
 } from './extractionRules.js';
 
 describe('tokenizer & safe FTS5 query builder (ADR-004)', () => {
+  it('keeps fallback tokens separate when reusing the same text across comparisons', () => {
+    const similarity = createLexicalComparator();
+    expect(similarity('the coffee', 'coffee')).toBe(1);
+    expect(similarity('the coffee', 'the')).toBe(0.5);
+    expect(similarity('the', 'the coffee')).toBe(0.5);
+    expect(similarity('the coffee', 'coffee')).toBe(1);
+    expect(similarity('茶', '茶')).toBe(1);
+    expect(similarity('', '')).toBe(0);
+  });
+
   it('generates CJK bigrams, unigrams, and normalized ASCII tokens', () => {
     const tokens = tokenizeForSearch('我喜欢手冲咖啡和 TypeScript 开发');
     expect(tokens).toContain('手冲');

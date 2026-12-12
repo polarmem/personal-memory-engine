@@ -9,6 +9,7 @@ import {
   classifyMemoryConflict,
   computeHybridScore,
   extractRuleBasedCandidates,
+  createLexicalComparator,
   lexicalJaccardSimilarity,
   packMemoriesWithinBudget,
   tokenizeForSearch,
@@ -66,6 +67,41 @@ export interface RetrieveInput {
   includePendingConfirmation?: boolean;
 }
 
+async function lexicalChannel(db: D1Database, userId: string, query: string) {
+  const ftsQuery = buildSafeFtsQuery(query);
+  const scores = new Map<string, number>();
+  if (!ftsQuery) return scores;
+  const { results } = await db.prepare(
+    `SELECT memory_id, bm25(memories_fts) AS rank_score
+     FROM memories_fts
+     WHERE user_id = ? AND memories_fts MATCH ?
+     ORDER BY rank_score ASC
+     LIMIT 60`,
+  ).bind(userId, ftsQuery).all<{ memory_id: string; rank_score: number }>();
+  for (const hit of results) scores.set(hit.memory_id, hit.rank_score);
+  return scores;
+}
+
+async function vectorChannel(db: D1Database, env: WorkerEnv, userId: string, query: string) {
+  const start = Date.now();
+  const embedded = await embedTextForUser(db, env, userId, query);
+  const embeddingLatencyMs = Date.now() - start;
+  const result = embedded
+    ? await queryVectors(db, env, {
+        userId, embeddingSpaceId: embedded.embeddingSpaceId, queryVector: embedded.vector, topK: 40,
+      })
+    : { backend: 'none' as const, degradationReason: 'embedding_unavailable', hits: [] };
+  const vectorScoreMap = new Map(result.hits.map(hit => [hit.memoryId, hit.score] as const));
+  return { embeddingLatencyMs, vectorScoreMap, vectorBackend: result.backend, degradationReason: result.degradationReason };
+}
+
+async function graphChannel(db: D1Database, userId: string, query: string) {
+  const matchedEntities = await matchNames(db, userId, query);
+  const seeds = matchedEntities.filter(hit => !hit.ambiguous).map(hit => hit.entityId);
+  const graphScoreMap = await expandGraphMemoryScores(db, userId, seeds.slice(0, 6));
+  return { matchedEntities, seeds, graphScoreMap };
+}
+
 export async function retrieveMemories(
   db: D1Database,
   env: WorkerEnv,
@@ -81,61 +117,24 @@ export async function retrieveMemories(
   const maxMemoryTokens = Math.max(200, Math.min(4000, input.maxMemoryTokens ?? 1200));
   const minRelevance = input.minRelevanceThreshold ?? 0.25;
 
-  // 1. Embedding channel (timed separately per REV-001)
-  const embedStart = Date.now();
-  const embedded = await embedTextForUser(db, env, userId, input.query);
-  const embeddingLatencyMs = Date.now() - embedStart;
-
-  const localWorkStart = Date.now();
-
-  // 2. Lexical FTS5 BM25 channel (safe quoted query)
-  const ftsQuery = buildSafeFtsQuery(input.query);
-  const bm25Map = new Map<string, number>();
-  if (ftsQuery) {
-    const { results: ftsHits } = await db
-      .prepare(
-        `SELECT memory_id, bm25(memories_fts) AS rank_score
-         FROM memories_fts
-         WHERE user_id = ? AND memories_fts MATCH ?
-         ORDER BY rank_score ASC
-         LIMIT 60`,
-      )
-      .bind(userId, ftsQuery)
-      .all<{ memory_id: string; rank_score: number }>();
-
-    for (const h of ftsHits) {
-      bm25Map.set(h.memory_id, h.rank_score);
-    }
-  }
-
-  // 3. Vector channel (Vectorize or bounded D1 cosine fallback; D1 re-verifies visibility!)
-  let vectorBackend: 'vectorize' | 'd1' | 'none' = 'none';
-  let degradationReason: string | null = embedded ? null : 'embedding_unavailable';
-  const vectorScoreMap = new Map<string, number>();
-  if (embedded) {
-    const vecOut = await queryVectors(db, env, {
-      userId,
-      embeddingSpaceId: embedded.embeddingSpaceId,
-      queryVector: embedded.vector,
-      topK: 40,
-    });
-    vectorBackend = vecOut.backend;
-    degradationReason = vecOut.degradationReason;
-    for (const hit of vecOut.hits) {
-      vectorScoreMap.set(hit.memoryId, hit.score);
-    }
-  }
-
-  // 4. Graph 1-2 hop expansion channel
-  const matchedEntities = await matchNames(db,userId,input.query);
-  const seeds = matchedEntities.filter(hit=>!hit.ambiguous).map(hit=>hit.entityId);
+  // Independent reads overlap the embedding request. Merge in a stable channel
+  // order, then recheck visibility against D1 before scoring any candidates.
+  const [vector, bm25Map, graph, episodes] = await Promise.all([
+    vectorChannel(db, env, userId, input.query),
+    lexicalChannel(db, userId, input.query),
+    graphChannel(db, userId, input.query),
+    input.sessionId ? listEpisodes(db, userId, { sessionId: input.sessionId, limit: 6 }) : [],
+  ]);
+  const { embeddingLatencyMs, vectorScoreMap, vectorBackend, degradationReason } = vector;
+  const { matchedEntities, seeds, graphScoreMap } = graph;
+  const sessionContextText = episodes.slice(-3).map(e => e.content).join(' ');
+  const contextSimilarity = createLexicalComparator();
   const historical = /以前|曾经|过去|历史|当时|之前|参加过|previously|formerly|used to|in the past/i.test(input.query);
   const asksRelation = /(?:还在|参加过|加入|退出|隶属|成员|member of|still (?:in|at)|belong to)/i.test(input.query);
-const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him|her|them)\b/i.test(input.query)
+  const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him|her|them)\b/i.test(input.query)
     && !matchedEntities.some(entity => !entity.ambiguous && entity.entityType === 'person');
   const ambiguous = matchedEntities.some(entity => entity.ambiguous) || (asksRelation && unresolvedPerson);
   const queryIntent:QueryIntent = historical && (matchedEntities.length || asksRelation) ? 'entity_history' : matchedEntities.length||asksRelation ? 'entity_current' : /喜欢|偏好|平时|习惯|prefer|favorite/i.test(input.query)?'preference':'general';
-  const graphScoreMap = await expandGraphMemoryScores(db,userId,seeds.slice(0,6));
   const matchBoth = asksRelation && seeds.length === 2;
   const hits = await relationEvidence(db, userId, seeds, [...new Set([...bm25Map.keys(), ...vectorScoreMap.keys(), ...graphScoreMap.keys()])], matchBoth);
   const contexts = new Map<string,EvidenceHit[]>();
@@ -149,16 +148,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
   const excluded = new Map<string,RetrievalExcludedReason>();
   const usable = (hit:EvidenceHit) => (hit.lifecycleState==='active' && hit.eventType!=='end') || (hit.lifecycleState==='ended' && (queryIntent==='entity_history' || (hit.eventType==='end' && !hit.newerInterval)));
   const preferred = [...directIds].filter(id=>contexts.get(id)!.some(usable));
-
-  // 5. Recent session context overlap
-  let sessionContextText = '';
-  if (input.sessionId) {
-    const recentEps = await listEpisodes(db, userId, { sessionId: input.sessionId, limit: 6 });
-    sessionContextText = recentEps
-      .slice(-3)
-      .map((e) => e.content)
-      .join(' ');
-  }
+  const preferredIds = new Set(preferred);
 
   // 6. Authoritative D1 fetch of eligible active candidate memories
   const candidateIds = Array.from(
@@ -205,7 +195,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
     const record = rowToMemoryRecord(row);
     const lexicalMatch = bm25Map.has(record.id) && groundedLexicalMatch(input.query, lexicalAnchors, record.content);
     const contextScore = sessionContextText
-      ? Math.min(1, lexicalJaccardSimilarity(record.content, sessionContextText) * 2.5)
+      ? Math.min(1, contextSimilarity(record.content, sessionContextText) * 2.5)
       : 0;
 
     const scoreOut = computeHybridScore(
@@ -223,7 +213,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
         rawBm25Score: bm25Map.has(record.id) ? (bm25Map.get(record.id) ?? null) : null,
         groundedLexicalMatch: lexicalMatch,
         contextScore,
-        graphScore: preferred.includes(record.id) ? 1 : graphScoreMap.get(record.id) ?? 0,
+        graphScore: preferredIds.has(record.id) ? 1 : graphScoreMap.get(record.id) ?? 0,
       },
       {
         nowMs,
@@ -236,10 +226,10 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
     if(record.canonicalKey?.startsWith('rel_evt:')&&!related.length) excluded.set(record.id,'quarantined');
     if(ambiguous) excluded.set(record.id,'ambiguous_entity');
     else if(related.length&&!related.some(usable)) excluded.set(record.id,related.some(hit=>hit.reviewStatus==='pending_confirmation'||hit.reviewStatus==='rejected')?'quarantined':'superseded_by_end_event');
-    else if ((record.canonicalKey?.startsWith('rel_evt:') && !directIds.has(record.id)) || (asksRelation && (!seeds.length || ((matchBoth || hits.length > 0) && !preferred.includes(record.id))))) excluded.set(record.id,'below_threshold');
+    else if ((record.canonicalKey?.startsWith('rel_evt:') && !directIds.has(record.id)) || (asksRelation && (!seeds.length || ((matchBoth || hits.length > 0) && !preferredIds.has(record.id))))) excluded.set(record.id,'below_threshold');
     else if(queryIntent==='general'&&!seeds.length&&!/[我俺]|\b(?:my|me|mine)\b/i.test(input.query) && !bm25Map.has(record.id) && scoreOut.breakdown.vector<0.55) excluded.set(record.id,'below_threshold');
     // Direct graph evidence and strong semantic matches need no keyword overlap.
-    if (!excluded.has(record.id) && !preferred.includes(record.id) && (vectorScoreMap.get(record.id) ?? 0) < 0.55
+    if (!excluded.has(record.id) && !preferredIds.has(record.id) && (vectorScoreMap.get(record.id) ?? 0) < 0.55
       && !lexicalMatch) {
       excluded.set(record.id, 'below_threshold');
     }
@@ -249,7 +239,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
 
   const eligibleRanked = scoredRows
     .filter((s) => s.scoreOut.eligible)
-    .sort((a, b) => Number(preferred.includes(b.record.id))-Number(preferred.includes(a.record.id)) || b.scoreOut.finalScore - a.scoreOut.finalScore || b.record.updatedAt - a.record.updatedAt);
+    .sort((a, b) => Number(preferredIds.has(b.record.id))-Number(preferredIds.has(a.record.id)) || b.scoreOut.finalScore - a.scoreOut.finalScore || b.record.updatedAt - a.record.updatedAt);
 
   // 8. Strict Token Budget packing + redundancy suppression
   const packed = packMemoriesWithinBudget(
@@ -317,7 +307,7 @@ const unresolvedPerson = /(?<!其)(?:他们|她们|他|她)|\b(?:he|she|they|him
     );
   }
 
-  const localLatencyMs = Date.now() - localWorkStart + (embedStart - localStart);
+  const localLatencyMs = Math.max(0, Date.now() - localStart - embeddingLatencyMs);
   const fencedPromptPreview = buildFencedMemoryPrompt(
     selectedMemories.map((m) => ({
       id: m.id,
