@@ -86,7 +86,7 @@ export const mcpToolSchemas = {
   create_memory: createMemorySchema,
   update_memory: updateMemoryBase.extend({ memoryId: id }).refine(v => Object.keys(v).length > 2).refine(ordered),
   delete_memory: deleteMemorySchema.extend({ memoryId: id }),
-  get_user_profile: z.object({ includeInferred: z.boolean().default(false) }).strict(),
+  get_user_profile: z.object({ includeInferred: z.boolean().default(false), offset: count.default(0) }).strict(),
   get_recent_context: z.object({ limit: positive.max(50).default(10), sessionId: id.optional() }).strict(),
   get_memory_sources: z.object({ memoryId: id }).strict(),
   consolidate_memory: consolidationOptionsSchema,

@@ -50,8 +50,15 @@ export async function runConsolidation(
       .prepare(
         `SELECT cs.id, cs.title
          FROM conversation_sessions cs
-         LEFT JOIN episode_summaries es ON es.user_id = cs.user_id AND es.session_id = cs.id AND es.stale = 0
-         WHERE cs.user_id = ? AND es.id IS NULL
+         WHERE cs.user_id = ?
+           AND EXISTS (SELECT 1 FROM episodes WHERE user_id=cs.user_id AND session_id=cs.id AND role <> 'assistant')
+           AND NOT EXISTS (
+             SELECT 1 FROM episode_summaries es JOIN summary_episodes se
+               ON se.user_id=es.user_id AND se.summary_id=es.id
+             WHERE es.user_id=cs.user_id AND es.session_id=cs.id AND es.stale=0
+               AND se.episode_id=(SELECT id FROM episodes WHERE user_id=cs.user_id AND session_id=cs.id
+                                   ORDER BY created_at DESC, id DESC LIMIT 1)
+           )
          ORDER BY cs.updated_at DESC
          LIMIT ?`,
       )
@@ -89,28 +96,34 @@ export async function runConsolidation(
           ? `最近 ${eps.length}/${totalEps} 条记录（局部覆盖）`
           : `共 ${totalEps} 条记录`;
       const summaryText = `会话「${sess.title}」摘要（${coverageLabel}）：${userSnippets.join('；')}`.slice(0, 2000);
-      counts.sessionsSummarized = (counts.sessionsSummarized ?? 0) + 1;
-
       if (!dryRun) {
         const sumId = generateId('sum');
         const now = Date.now();
-        await db.batch([
-          db
-            .prepare(
-              `INSERT INTO episode_summaries (id, user_id, session_id, content, stale, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 0, ?, ?)`,
-            )
-            .bind(sumId, auth.userId, sess.id, summaryText, now, now),
-          ...eps.map((ep) =>
-            db
-              .prepare(
-                `INSERT INTO summary_episodes (user_id, summary_id, episode_id)
-                 VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
-              )
-              .bind(auth.userId, sumId, ep.id),
-          ),
+        // A concurrent append must not let a summary built from the old snapshot become current.
+        // A concurrent consolidation covering the same latest episode wins only once.
+        const latestId = epRows[0]!.id;
+        const [, inserted] = await db.batch([
+          db.prepare(`UPDATE episode_summaries SET stale=1, updated_at=max(created_at,?1)
+            WHERE user_id=?2 AND session_id=?3 AND stale=0
+              AND NOT EXISTS (SELECT 1 FROM summary_episodes
+                WHERE user_id=?2 AND summary_id=episode_summaries.id AND episode_id=?4)
+              AND (SELECT count(*) FROM episodes WHERE user_id=?2 AND session_id=?3)=?5`)
+            .bind(now, auth.userId, sess.id, latestId, totalEps),
+          db.prepare(`INSERT INTO episode_summaries (id,user_id,session_id,content,stale,created_at,updated_at)
+            SELECT ?1,?2,?3,?4,0,?5,?5
+            WHERE (SELECT count(*) FROM episodes WHERE user_id=?2 AND session_id=?3)=?6
+              AND (SELECT id FROM episodes WHERE user_id=?2 AND session_id=?3
+                   ORDER BY created_at DESC, id DESC LIMIT 1)=?7
+              AND NOT EXISTS (SELECT 1 FROM episode_summaries WHERE user_id=?2 AND session_id=?3 AND stale=0)`)
+            .bind(sumId, auth.userId, sess.id, summaryText, now, totalEps, latestId),
+          db.prepare(`INSERT INTO summary_episodes (user_id,summary_id,episode_id)
+            SELECT ?1,?2,value FROM json_each(?3)
+            WHERE EXISTS (SELECT 1 FROM episode_summaries WHERE user_id=?1 AND id=?2)`)
+            .bind(auth.userId, sumId, JSON.stringify(eps.map(ep => ep.id))),
         ]);
+        if (!inserted?.meta.changes) continue;
       }
+      counts.sessionsSummarized = (counts.sessionsSummarized ?? 0) + 1;
     }
 
     // 2. Active memories maintenance: outdated tagging, duplicate merge, importance reinforcement
@@ -179,8 +192,13 @@ export async function runConsolidation(
     }
 
     // 2c. Mild importance reinforcement from high access frequency
-    for (const mem of remaining) {
-      if (supersededIds.has(mem.id)) continue;
+    const eligibleSources = remaining.filter(m =>
+      !supersededIds.has(m.id) &&
+      (m.reviewStatus === 'confirmed' || m.reviewStatus === 'unreviewed') &&
+      (m.validFrom === null || m.validFrom <= now) &&
+      (m.validUntil === null || m.validUntil >= now)
+    );
+    for (const mem of eligibleSources) {
       if (mem.accessCount >= 5 && mem.importance < 0.92) {
         const nextImp = Number(Math.min(0.95, mem.importance + 0.04).toFixed(3));
         counts.importanceAdjusted = (counts.importanceAdjusted ?? 0) + 1;
@@ -195,8 +213,8 @@ export async function runConsolidation(
 
     // 3. Long-term pattern abstraction (strictly as model_inference + pending_confirmation)
     const byCategory = new Map<string, typeof remaining>();
-    for (const mem of remaining) {
-      if (supersededIds.has(mem.id) || mem.epistemicType === 'model_inference') continue;
+    for (const mem of eligibleSources) {
+      if (mem.epistemicType === 'model_inference') continue;
       const list = byCategory.get(mem.category) ?? [];
       list.push(mem);
       byCategory.set(mem.category, list);

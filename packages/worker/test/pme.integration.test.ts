@@ -953,32 +953,34 @@ describe('PME End-to-End Verification on Real Miniflare Local D1 + FTS5', () => 
   });
 });
 
+async function syntheticFixture(db: D1Database, label: string) {
+  const app = createApp();
+  const env:WorkerEnv={DB:db,PME_LOCAL_DEV:'1',PME_ALLOW_REGISTRATION:'true',PME_PBKDF2_ITERATIONS:'10000',PME_DEFAULT_DAILY_USD_LIMIT:'5'};
+  let token='';
+  async function request(route:string,method='GET',payload?:unknown){
+    const headers=new Headers({'Content-Type':'application/json'});if(token)headers.set('Authorization','Bearer '+token);
+    return app.fetch(new Request('http://127.0.0.1:8787/api/v1/'+route,{method,headers,body:payload===undefined?undefined:JSON.stringify(payload)}),env);
+  }
+  async function json<T>(route:string,method='GET',payload?:unknown){
+    const response=await request(route,method,payload);const value=await response.json();
+    expect(response.ok,route+' '+JSON.stringify(value)).toBe(true);return value as T;
+  }
+  const account=await json<{sessionToken:string;user:{id:string}}>('auth/register','POST',{email:label+'@synthetic.test',password:'SyntheticPassword123!'});token=account.sessionToken;
+  const session=(await json<{conversation:{id:string}}>('conversations','POST',{title:'Synthetic graph'})).conversation.id;
+  return {userId:account.user.id,env,json,request,
+    say:(content:string)=>json<{extraction:{created:MemoryRecord[]};retrieval:{memories:MemoryRecord[]}}>('chat','POST',{sessionId:session,content}),
+    find:(query:string)=>json<{memories:MemoryRecord[];trace:RetrievalTrace;fencedPromptPreview:string}>('memories/retrieve','POST',{query}),
+    graph:(suffix='')=>json<GraphResponse>('graph'+suffix)};
+}
+
 describe('Temporal graph contract on synthetic fixtures',()=>{
-  const app=createApp();
   let mf:Miniflare, db:D1Database;
   beforeAll(async()=>{
     mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response()}}',d1Databases:{DB:'temporal',OLD:'legacy'}});
     db=await mf.getD1Database('DB');await applySqlScript(db,MIGRATION_SQL);
   });
   afterAll(async()=>{await mf?.dispose()});
-  async function fixture(label:string){
-    const env:WorkerEnv={DB:db,PME_LOCAL_DEV:'1',PME_ALLOW_REGISTRATION:'true',PME_PBKDF2_ITERATIONS:'10000',PME_DEFAULT_DAILY_USD_LIMIT:'5'};
-    let token='';
-    async function request(route:string,method='GET',payload?:unknown){
-      const headers=new Headers({'Content-Type':'application/json'});if(token)headers.set('Authorization','Bearer '+token);
-      return app.fetch(new Request('http://127.0.0.1:8787/api/v1/'+route,{method,headers,body:payload===undefined?undefined:JSON.stringify(payload)}),env);
-    }
-    async function json<T>(route:string,method='GET',payload?:unknown){
-      const response=await request(route,method,payload);const value=await response.json();
-      expect(response.ok,route+' '+JSON.stringify(value)).toBe(true);return value as T;
-    }
-    const account=await json<{sessionToken:string;user:{id:string}}>('auth/register','POST',{email:label+'@synthetic.test',password:'SyntheticPassword123!'});token=account.sessionToken;
-    const session=(await json<{conversation:{id:string}}>('conversations','POST',{title:'Synthetic graph'})).conversation.id;
-    return {userId:account.user.id,env,json,request,
-      say:(content:string)=>json<{extraction:{created:MemoryRecord[]};retrieval:{memories:MemoryRecord[]}}>('chat','POST',{sessionId:session,content}),
-      find:(query:string)=>json<{memories:MemoryRecord[];trace:RetrievalTrace;fencedPromptPreview:string}>('memories/retrieve','POST',{query}),
-      graph:(suffix='')=>json<GraphResponse>('graph'+suffix)};
-  }
+  const fixture = (label: string) => syntheticFixture(db, label);
   it('rejects unsupported embeddings, grounds degraded recall, and backfills current vectors idempotently', async()=>{
     const user=await fixture('embedding-p0');
     const unsupported={provider:'deepseek',model:'deepseek-flash',params:{}};
@@ -1164,5 +1166,140 @@ describe('Temporal graph contract on synthetic fixtures',()=>{
     const {edgeEvents,...legacy}=archive;
     await user.json('data/restore','POST',{...legacy,format:'pme_backup_v1',evidence:legacy.evidence.map(({id,createdAt,...rest})=>rest),edges:legacy.edges.map(({version,reviewStatus,validFrom,validUntil,...rest})=>rest)});
     expect((await detail()).timeline?.events).toEqual([]);
+  });
+
+});
+
+describe('Memory lifecycle and import regressions', () => {
+  let mf: Miniflare, db: D1Database;
+  beforeAll(async () => {
+    mf = new Miniflare({ modules: true, script: 'export default {fetch(){return new Response()}}',
+      d1Databases: { DB: 'lifecycle' } });
+    db = await mf.getD1Database('DB');
+    await applySqlScript(db, MIGRATION_SQL);
+  });
+  afterAll(async () => { await mf?.dispose(); });
+  const fixture = (label: string) => syntheticFixture(db, label);
+
+  it('counts all active and pending memories and pages visible profile records', async () => {
+    const u = await fixture('window-check');
+    await db.prepare(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<205)
+      INSERT INTO memories(id,user_id,fts_rowid,content,category,epistemic_type,review_status,status,sensitivity,confidence,importance,created_at,updated_at)
+      SELECT 'aud'||n,?,400000+n,'record '||n,'project','user_statement',
+        CASE WHEN n=1 THEN 'pending_confirmation' ELSE 'unreviewed' END,'active','normal',0.7,0.5,n,n FROM seq`)
+      .bind(u.userId).run();
+    type Page = { nextOffset: number | null; sections: { items: MemoryRecord[] }[] };
+    const first = await u.json<Page>('profile');
+    expect(first).toMatchObject({totalActive: 205, pendingConfirmationCount: 1, totalVisible: 204, nextOffset: 200});
+    const last = await u.json<Page>('profile?offset=' + first.nextOffset);
+    expect(last.nextOffset).toBeNull();
+    const ids = new Set([...first.sections, ...last.sections].flatMap(s => s.items.map(m => m.id)));
+    expect(ids.size).toBe(204);
+    expect(ids.has('aud1')).toBe(false);
+    const inferred = await u.json<Page>('profile?offset=200&includeInferred=true');
+    expect(inferred.sections.flatMap(s => s.items.map(m => m.id))).toContain('aud1');
+    expect((await u.request('profile?offset=-1')).status).toBe(400);
+  });
+
+  it('invalidates summaries on append and repairs old summaries missing the latest episode', async () => {
+    const u = await fixture('later-append');
+    const append = (content: string, sessionId?: string) => u.json<{ sessionId: string }>(
+      'data/import-episodes', 'POST', {sessionId, extractMemories: false, turns: [{role: 'user', content}]});
+    const {sessionId} = await append('alpha');
+    const fresh = async () => (await db.prepare('SELECT content FROM episode_summaries WHERE session_id=? AND stale=0')
+      .bind(sessionId).all<{content: string}>()).results;
+    await u.json('consolidate', 'POST', {});
+    expect(await fresh()).toHaveLength(1);
+    await append('beta', sessionId);
+    expect(await fresh()).toHaveLength(0);
+    await db.prepare('UPDATE episode_summaries SET stale=0 WHERE session_id=?').bind(sessionId).run();
+    await Promise.all([u.json('consolidate', 'POST', {}), u.json('consolidate', 'POST', {})]);
+    expect(await fresh()).toEqual([{content: expect.stringMatching(/alpha.*beta/)}]);
+    await u.json('chat', 'POST', {sessionId, content: 'gamma'});
+    expect(await fresh()).toHaveLength(0);
+    await u.json('consolidate', 'POST', {});
+    expect(await fresh()).toEqual([{content: expect.stringContaining('gamma')}]);
+  });
+
+  it('excludes rejected, future and pending facts from new inferred profiles', async () => {
+    const u = await fixture('pattern');
+    const create = (content: string, validFrom?: number) => u.json<{memory: MemoryRecord}>(
+      'memories', 'POST', {content, category: 'project', validFrom});
+    await create('amberlake');
+    await create('copperfield');
+    await create('futureMarker', Date.now() + 60000);
+    const {memory} = await create('rejectedMarker');
+    await u.json('memories/' + memory.id + '/reject', 'POST', {expectedVersion: memory.version});
+    const pending = await create('pendingMarker');
+    await db.prepare("UPDATE memories SET review_status='pending_confirmation' WHERE id=?").bind(pending.memory.id).run();
+    const pattern = () => db.prepare("SELECT content,review_status FROM memories WHERE user_id=? AND epistemic_type='model_inference'")
+      .bind(u.userId).first<{content: string; review_status: string}>();
+    await u.json('consolidate', 'POST', {});
+    expect(await pattern()).toBeNull();
+    await create('thirdValid');
+    await u.json('consolidate', 'POST', {});
+    const result = await pattern();
+    expect(result?.review_status).toBe('pending_confirmation');
+    expect(result?.content).toContain('thirdValid');
+    expect(result?.content).not.toMatch(/Marker/);
+  });
+
+  it('scrubs every deleted snapshot at rest and also protects legacy exports and restores', async () => {
+    const u = await fixture('snapshot');
+    const {memory} = await u.json<{memory: MemoryRecord}>('memories', 'POST',
+      {content: 'amberArchiveSample', category: 'explicit_fact'});
+    const path = 'memories/' + memory.id;
+    await u.json(path, 'PATCH', {expectedVersion: 1, content: 'copperArchiveSample'});
+    await u.json(path, 'DELETE', {expectedVersion: 2});
+    const versions = await db.prepare("SELECT json_extract(snapshot_json,'$.content') AS body FROM memory_versions WHERE memory_id=?")
+      .bind(memory.id).all<{body: string}>();
+    expect(versions.results.map(r => r.body)).toEqual(['', '', '']);
+    await db.prepare('UPDATE memory_versions SET snapshot_json=? WHERE memory_id=? AND version=1')
+      .bind(JSON.stringify(memory), memory.id).run();
+    const backup = await u.json<BackupArchiveV2>('data/export');
+    expect(JSON.stringify(backup)).not.toContain('ArchiveSample');
+    expect(backup.versions.every(v => v.snapshot.status === 'deleted' && !v.snapshot.content)).toBe(true);
+    await u.json('data/restore', 'POST', backup);
+    expect(JSON.stringify(await u.json(path))).not.toContain('ArchiveSample');
+    expect((await u.find('amberArchiveSample')).memories).toHaveLength(0);
+  });
+
+  it('rejects entire invalid imports and deduplicates repeated legacy multi-turn batches', async () => {
+    const u = await fixture('retry');
+    const turns = Array.from({length: 13}, (_, i) => ({role: 'user', content: 'fixture-' + i}));
+    const route = 'data/import-episodes';
+    expect((await u.request(route, 'POST', {turns})).status).toBe(400);
+    expect((await u.request(route, 'POST', {turns: [turns[0], null]})).status).toBe(400);
+    expect((await u.request(route, 'POST', {sessionId: 'unknown', content: 'x'})).status).toBe(404);
+    const count = () => db.prepare('SELECT count(*) AS n FROM episodes WHERE user_id=?').bind(u.userId).first('n');
+    expect(await count()).toBe(0);
+    const send = (sessionId?: string) => u.json<{sessionId: string; episodeIds: string[]}>(
+      route, 'POST', {sessionId, extractMemories: false, turns: turns.slice(0,12)});
+    const a = await send();
+    const b = await send(a.sessionId);
+    expect(a.episodeIds).toHaveLength(12);
+    expect(b.episodeIds).toEqual(a.episodeIds);
+    expect(await count()).toBe(12);
+  });
+
+  it('atomically resolves concurrent retries, preserves intentional repeats and rejects key conflicts', async () => {
+    const u = await fixture('concurrent-import');
+    const body = {idempotencyKey: 'first-batch', turns: [
+      {role: 'user', content: '我平时喜欢喝拿铁。'}, {role: 'assistant', content: '收到。'},
+    ]};
+    const send = () => u.json<{sessionId: string; episodeIds: string[]; replayed: boolean; extractedCount: number}>(
+      'data/import-episodes', 'POST', body);
+    const [a, b] = await Promise.all([send(), send()]);
+    expect(a.sessionId).toBe(b.sessionId);
+    expect(a.episodeIds).toEqual(b.episodeIds);
+    expect(a.replayed).not.toBe(b.replayed);
+    expect(a.extractedCount + b.extractedCount).toBeGreaterThan(0);
+    const archive = await u.json<BackupArchiveV2>('data/export');
+    expect(archive.episodes).toHaveLength(2);
+    await u.json('data/restore', 'POST', archive);
+    expect((await send()).replayed).toBe(true);
+    expect((await u.request('data/import-episodes', 'POST', {...body, turns: body.turns.slice(1)})).status).toBe(409);
+    await u.json('data/import-episodes', 'POST', {...body, sessionId: a.sessionId, idempotencyKey: 'second-batch'});
+    expect((await u.json<BackupArchiveV2>('data/export')).episodes).toHaveLength(4);
   });
 });

@@ -83,7 +83,7 @@ import { reviewGraphEdgeSchema } from '@pme/shared';
 import { extractAndStoreFromEpisode, getUserProfile, retrieveMemories } from './memory/retrieval.js';
 import { listConsolidationRuns, runConsolidation } from './memory/consolidation.js';
 import { createMcpRouter } from './mcp/server.js';
-import { exportBackupArchive, importAuthorizedHistoricalText, restoreBackupArchive } from './routes/data.js';
+import { exportBackupArchive, importSchema, importAuthorizedHistoricalText, restoreBackupArchive } from './routes/data.js';
 
 export function createApp() {
   const app = new Hono<AppEnv>();
@@ -642,7 +642,9 @@ export function createApp() {
   api.get('/profile', requireScope('profile:read'), async (c) => {
     const auth = c.get('auth')!;
     const includeInferred = c.req.query('includeInferred') === 'true';
-    return c.json(await getUserProfile(c.env.DB, auth.userId, includeInferred));
+    const offset = z.coerce.number().int().nonnegative().safe().safeParse(c.req.query('offset') ?? 0);
+    if (!offset.success) return c.json({ error: 'invalid_offset' }, 400);
+    return c.json(await getUserProfile(c.env.DB, auth.userId, includeInferred, offset.data));
   });
 
   api.get('/graph', requireScope('memory:read'), async (c) => {
@@ -1120,43 +1122,19 @@ export function createApp() {
 
   api.post('/data/import-episodes', requireScope('memory:write'), async (c) => {
     const auth = c.get('auth')!;
-    const body = (await c.req.json().catch(() => null)) as {
-      title?: string;
-      content?: string;
-      sessionId?: string;
-      source?: 'web' | 'mcp' | 'api' | 'import';
-      provider?: ProviderId | null;
-      modelId?: string | null;
-      turns?: Array<{ role: 'user' | 'assistant' | 'system_import'; content: string }>;
-      extractMemories?: boolean;
-    } | null;
-    const validTurns = Array.isArray(body?.turns)
-      ? body.turns.filter(
-          (t) =>
-            t &&
-            (t.role === 'user' || t.role === 'assistant' || t.role === 'system_import') &&
-            typeof t.content === 'string' &&
-            t.content.trim().length > 0,
-        )
-      : [];
-    if (!body || (!body.content?.trim() && validTurns.length === 0)) return c.json({ error: 'invalid_request' }, 400);
-    const validProviders = new Set<ProviderId>(['openai', 'gemini', 'anthropic', 'deepseek', 'ollama', 'workers_ai', 'mock']);
-    const provider = body.provider && validProviders.has(body.provider) ? body.provider : null;
-    const validSources = new Set(['web', 'mcp', 'api', 'import'] as const);
-    const source = body.source && validSources.has(body.source) ? body.source : 'import';
-    return c.json(
-      await importAuthorizedHistoricalText(c.env.DB, c.env, auth, {
-        title: body.title ?? 'Authorized Historical Import',
-        content: body.content,
-        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
-        source,
-        provider,
-        modelId: typeof body.modelId === 'string' ? body.modelId.slice(0, 128) : null,
-        turns: validTurns,
-        extractMemories: body.extractMemories,
-      }),
-      201,
-    );
+    const body = await c.req.json().catch(() => null);
+    const key = c.req.header('Idempotency-Key');
+    if (key !== undefined && body && typeof body === 'object' && !Array.isArray(body)) {
+      if (body.idempotencyKey !== undefined && body.idempotencyKey !== key) {
+        return c.json({ error: 'conflicting_idempotency_keys' }, 400);
+      }
+      body.idempotencyKey = key;
+    }
+    const parsed = importSchema.safeParse(body);
+    if (!parsed.success) return c.json({ error: 'invalid_request', details: parsed.error.flatten() }, 400);
+    const result = await importAuthorizedHistoricalText(c.env.DB, c.env, auth, parsed.data);
+    if ('error' in result) return c.json(result, result.error === 'session_not_found' ? 404 : 409);
+    return c.json(result, result.replayed ? 200 : 201);
   });
 
   app.route('/api/v1', api);

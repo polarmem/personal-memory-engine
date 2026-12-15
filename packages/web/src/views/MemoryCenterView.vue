@@ -180,7 +180,7 @@ async function handleReview(action: 'confirm' | 'reject') {
 }
 
 async function handleDelete() {
-  if (!selected.value || !window.confirm(tx('确认删除这条记忆？此操作无法撤销。','Delete this memory? This cannot be undone.'))) return;
+  if (!selected.value || !window.confirm(tx('删除这条记忆及所有版本的正文？原始对话和已下载的备份仍会保留。','Erase this memory and all versions of its text? Original conversations and downloaded backups are retained.'))) return;
   try {
     const id = selected.value.id;
     await api.deleteMemory(id, selected.value.version, suppressReextraction.value);

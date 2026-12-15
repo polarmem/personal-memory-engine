@@ -111,6 +111,7 @@ Codex should configure two lightweight lifecycle hooks in `C:\Users\polar\.codex
   {
     "title": "[Codex] <first 48 chars of user prompt>",
     "sessionId": "<cached PME sessionId for this Codex thread, omit on first turn>",
+    "idempotencyKey": "codex:<thread>:<turn>:<first-line>:<last-line>",
     "source": "api",
     "provider": "openai",
     "modelId": "<active Codex model slug>",
@@ -121,6 +122,11 @@ Codex should configure two lightweight lifecycle hooks in `C:\Users\polar\.codex
     "extractMemories": true
   }
   ```
+- **Batch identity and retries**
+  - Send 1–12 nonempty turns. Invalid batches fail with HTTP 400 before writing anything. Split longer transcripts at stable turn boundaries.
+  - Set a stable `idempotencyKey` (1–256 characters) or the matching `Idempotency-Key` header for each batch, including the very first upload. Keys are scoped by owner and source. Persist the exact batch until acknowledged. Use a new key for a new turn even if the text repeats.
+  - HTTP 201 records the batch. Repeating its key returns HTTP 200, `replayed: true` and the original IDs without another extraction. Counts on a replay report zero new work. Reusing a key with changed turns, model settings or a different destination session returns HTTP 409. An unknown session returns HTTP 404.
+  - Without a key, the server deduplicates identical multi-turn batches in the same session. Single-turn uploads and requests without a known session need explicit keys for reliable retries. Episode persistence is atomic. Semantic extraction follows that commit and is not retried by replaying the import.
 - **Server-Side Guarantees**:
   - Reuses the exact same `conversation_sessions` entry in PME when `sessionId` is supplied (save returned `sessionId` in `pme_sync_state.json` keyed by Codex thread/session ID).
   - Runs automated semantic memory extraction **strictly on `role: "user"` turns**, never on `role: "assistant"` replies.

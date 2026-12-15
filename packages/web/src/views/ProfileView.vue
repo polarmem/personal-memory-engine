@@ -46,11 +46,20 @@ async function changeItem(item: MemoryRecord, remove = false) {
   }
 }
 
-async function loadProfile() {
+async function loadProfile(append = false) {
   error.value = '';
   loading.value = true;
   try {
-    profile.value = await api.getProfile(includeInferred.value);
+    const previous = append ? profile.value : null;
+    const page = await api.getProfile(includeInferred.value, previous?.nextOffset ?? 0);
+    if (previous) {
+      for (const section of page.sections) {
+        const old = previous.sections.find(s => s.category === section.category)?.items ?? [];
+        const seen = new Set(old.map(m => m.id));
+        section.items = [...old, ...section.items.filter(m => !seen.has(m.id))];
+      }
+    }
+    profile.value = page;
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : tx('无法载入画像','Could not load profile');
   } finally {
@@ -58,7 +67,7 @@ async function loadProfile() {
   }
 }
 
-onMounted(loadProfile);
+onMounted(() => loadProfile());
 </script>
 
 <template>
@@ -66,22 +75,22 @@ onMounted(loadProfile);
     <div class="kpi-strip" v-if="profile">
       <div class="kpi-cell"><div class="kpi-label">{{ tx('有效记忆','Active memories') }}</div><div class="kpi-value">{{ profile.totalActive }}</div></div>
       <div class="kpi-cell"><div class="kpi-label">{{ tx('待确认','Pending') }}</div><div class="kpi-value" :class="{ pending:profile.pendingConfirmationCount }">{{ profile.pendingConfirmationCount }}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">{{ tx('画像维度','Domains') }}</div><div class="kpi-value">{{ profile.sections.filter(s=>s.items.length).length }} <small>/ {{ categories.length }}</small></div></div>
+      <div class="kpi-cell"><div class="kpi-label">{{ tx('画像维度','Domains') }}</div><div class="kpi-value">{{ profile.sections.filter(s=>s.total).length }} <small>/ {{ categories.length }}</small></div></div>
     </div>
     <div class="row between">
       <p class="muted">{{ tx('未确认的推断默认隐藏。','Unconfirmed inferences are hidden by default.') }}</p>
-      <label class="check"><input type="checkbox" :disabled="loading" v-model="includeInferred" @change="loadProfile"/>{{ tx('显示模型推断','Include inferences') }}</label>
+      <label class="check"><input type="checkbox" :disabled="loading" v-model="includeInferred" @change="loadProfile()"/>{{ tx('显示模型推断','Include inferences') }}</label>
     </div>
-    <div v-if="error" role="alert" class="alert-banner alert-warn">{{ error }} <button class="text-button" @click="loadProfile">{{ tx('重试','Retry') }}</button></div>
+    <div v-if="error" role="alert" class="alert-banner alert-warn">{{ error }} <button class="text-button" @click="loadProfile()">{{ tx('重试','Retry') }}</button></div>
     <div v-if="loading" role="status" class="muted">{{ tx('正在读取画像…','Loading profile…') }}</div>
     <div v-else-if="profile" class="profile-grid">
       <div v-if="!profile.sections.length" class="empty-state panel">{{ tx('还没有画像记录。','No profile memories yet.') }}</div>
       <section v-for="sec in profile.sections" :key="sec.category" class="panel">
         <div class="panel-header">
           <h2 class="panel-title"><component :is="glyphs[sec.category]" :size="18" />{{ category(sec.category) }}</h2>
-          <span class="chip chip-neutral mono">{{ sec.items.length }}</span>
+          <span class="chip chip-neutral mono">{{ sec.items.length }}<template v-if="sec.total > sec.items.length"> / {{ sec.total }}</template></span>
         </div>
-        <p v-if="!sec.items.length" class="panel-body muted">{{ tx('暂无相关记忆。','No memories here yet.') }}</p>
+        <p v-if="!sec.items.length" class="panel-body muted">{{ sec.total ? tx('请加载更多记忆。','Load more to see these memories.') : tx('暂无相关记忆。','No memories here yet.') }}</p>
         <ul v-else class="dossier-list">
           <li v-for="item in sec.items" :key="item.id" class="dossier-item">
             <form v-if="editing === item.id" class="stack" @submit.prevent="changeItem(item)">
@@ -111,6 +120,9 @@ onMounted(loadProfile);
         </ul>
       </section>
     </div>
+    <button v-if="profile?.nextOffset != null" class="btn" :disabled="loading || saving" @click="loadProfile(true)">
+      {{ tx('加载更多记忆','Load more memories') }} · {{ profile.nextOffset }} / {{ profile.totalVisible }}
+    </button>
   </div>
 </template>
 

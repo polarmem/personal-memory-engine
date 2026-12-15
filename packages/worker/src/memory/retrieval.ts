@@ -703,44 +703,40 @@ export async function getUserProfile(
   db: D1Database,
   userId: string,
   includeInferred = false,
+  offset = 0,
 ) {
-  const [userRow, activeRows] = await Promise.all([
-    db
-      .prepare('SELECT id, email, daily_usd_limit FROM users WHERE id = ?')
-      .bind(userId)
-      .first<{ id: string; email: string; daily_usd_limit: number }>(),
-    listMemories(db, userId, { status: 'active', limit: 200 }),
+  const pageSize = 200;
+  const now = Date.now();
+  const visible = `user_id = ?1 AND status = 'active' AND review_status <> 'rejected'
+    AND (valid_from IS NULL OR valid_from <= ?2)
+    AND (valid_until IS NULL OR valid_until >= ?2)
+    AND (?3 = 1 OR (review_status <> 'pending_confirmation'
+      AND (epistemic_type <> 'model_inference' OR review_status = 'confirmed')))`;
+  const args = [userId, now, Number(includeInferred)];
+  const [user, totals, domains, page] = await db.batch([
+    db.prepare('SELECT id, email, daily_usd_limit FROM users WHERE id = ?').bind(userId),
+    db.prepare(`SELECT count(*) AS total, count(*) FILTER (WHERE review_status='pending_confirmation') AS pending
+      FROM memories WHERE user_id=? AND status='active'`).bind(userId),
+    db.prepare(`SELECT category, count(*) AS n FROM memories WHERE ${visible} GROUP BY category`).bind(...args),
+    db.prepare(`SELECT * FROM memories WHERE ${visible}
+      ORDER BY importance DESC, updated_at DESC, id DESC LIMIT ?4 OFFSET ?5`).bind(...args, pageSize, offset),
   ]);
-
+  const userRow = user!.results[0] as { id: string; email: string; daily_usd_limit: number } | undefined;
   if (!userRow) throw new Error('User not found');
-
-  const pendingConfirmationCount = activeRows.filter(
-    (m) => m.reviewStatus === 'pending_confirmation',
-  ).length;
-
-  const nowMs = Date.now();
-  const visible = activeRows.filter((m) => {
-    if (m.reviewStatus === 'rejected') return false;
-    if (m.validFrom !== null && m.validFrom > nowMs) return false;
-    if (m.validUntil !== null && m.validUntil < nowMs) return false;
-    if (!includeInferred && m.reviewStatus === 'pending_confirmation') return false;
-    if (!includeInferred && m.epistemicType === 'model_inference' && m.reviewStatus !== 'confirmed') {
-      return false;
-    }
-    return true;
-  });
-
-  const sections = PROFILE_CATEGORIES.map((category) => ({
-    category,
-    items: visible
-      .filter((m) => m.category === category)
-      .sort((a, b) => b.importance - a.importance || b.updatedAt - a.updatedAt),
-  }));
-
+  const counts = totals!.results[0] as { total: number; pending: number };
+  const byCategory = new Map((domains!.results as Array<{category: MemoryCategory; n: number}>)
+    .map(row => [row.category, row.n]));
+  const rows = (page!.results as MemoryRow[]).map(rowToMemoryRecord);
+  const totalVisible = [...byCategory.values()].reduce((sum, n) => sum + n, 0);
   return {
     user: { id: userRow.id, email: userRow.email, dailyUsdLimit: userRow.daily_usd_limit },
-    totalActive: activeRows.length,
-    pendingConfirmationCount,
-    sections,
+    totalActive: counts.total,
+    pendingConfirmationCount: counts.pending,
+    totalVisible,
+    nextOffset: offset + rows.length < totalVisible ? offset + rows.length : null,
+    sections: PROFILE_CATEGORIES.map(category => ({
+      category, total: byCategory.get(category) ?? 0,
+      items: rows.filter(m => m.category === category),
+    })),
   };
 }
