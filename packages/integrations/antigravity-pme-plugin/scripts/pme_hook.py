@@ -312,6 +312,7 @@ def handle_upload_bg(job_path_str: str) -> None:
                     "provider": "gemini",
                     "modelId": model[:120],
                     "turns": turns,
+                    "idempotencyKey": f"antigravity:{conversation_id}:{batch[0][0]}:{batch[-1][0]}",
                     "extractMemories": True,
                 }
                 if conv.get("pmeSessionId"):

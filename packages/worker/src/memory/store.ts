@@ -236,63 +236,45 @@ export interface AppendEpisodeInput {
   metadata?: Record<string, string | number | boolean | null>;
 }
 
-export async function appendEpisode(db: D1Database, input: AppendEpisodeInput): Promise<Episode> {
-  const now = Date.now();
-  const id = generateId('ep');
-  const contentSha256 = await sha256Hex(input.content);
-  const modality = input.modality ?? 'text';
-  const eventType = input.eventType ?? 'message';
-  const importanceHint = Math.max(0, Math.min(1, input.importanceHint ?? 0.5));
-  const metadata = input.metadata ?? {};
-
-  await db.batch([
-    db
-      .prepare(
-        `INSERT INTO episodes (
-          id, user_id, session_id, role, content, content_sha256,
-          modality, artifact_ref, source, provider, model_id,
-          event_type, importance_hint, metadata_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        id,
-        input.userId,
-        input.sessionId,
-        input.role,
-        input.content,
-        contentSha256,
-        modality,
-        input.artifactRef ?? null,
-        input.source,
-        input.provider ?? null,
-        input.modelId ?? null,
-        eventType,
-        importanceHint,
-        JSON.stringify(metadata),
-        now,
-      ),
-    db
-      .prepare(`UPDATE conversation_sessions SET updated_at = max(created_at, ?) WHERE user_id = ? AND id = ?`)
-      .bind(now, input.userId, input.sessionId),
-  ]);
-
+export async function prepareEpisode(input: AppendEpisodeInput, id = generateId('ep'), now = Date.now()): Promise<Episode> {
   return {
-    id,
-    userId: input.userId,
-    sessionId: input.sessionId,
-    role: input.role,
-    content: input.content,
-    contentSha256,
-    modality,
-    artifactRef: input.artifactRef ?? null,
-    source: input.source,
-    provider: input.provider ?? null,
-    modelId: input.modelId ?? null,
-    eventType,
-    importanceHint,
-    metadata,
-    createdAt: now,
+    id, userId: input.userId, sessionId: input.sessionId, role: input.role,
+    content: input.content, contentSha256: await sha256Hex(input.content),
+    modality: input.modality ?? 'text', artifactRef: input.artifactRef ?? null,
+    source: input.source, provider: input.provider ?? null, modelId: input.modelId ?? null,
+    eventType: input.eventType ?? 'message',
+    importanceHint: Math.max(0, Math.min(1, input.importanceHint ?? 0.5)),
+    metadata: input.metadata ?? {}, createdAt: now,
   };
+}
+
+// Both chat and imports must invalidate the old summary in the append transaction.
+export function episodeAppendStatements(db: D1Database, episodes: Episode[]) {
+  const last = episodes.at(-1);
+  if (!last || episodes.some(ep => ep.userId !== last.userId || ep.sessionId !== last.sessionId)) {
+    throw new Error('Expected one non-empty session batch');
+  }
+  return [
+    ...episodes.map(ep => db.prepare(`INSERT INTO episodes (
+        id, user_id, session_id, role, content, content_sha256,
+        modality, artifact_ref, source, provider, model_id,
+        event_type, importance_hint, metadata_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(ep.id, ep.userId, ep.sessionId, ep.role, ep.content, ep.contentSha256,
+        ep.modality, ep.artifactRef, ep.source, ep.provider, ep.modelId,
+        ep.eventType, ep.importanceHint, JSON.stringify(ep.metadata), ep.createdAt)),
+    db.prepare('UPDATE conversation_sessions SET updated_at = max(updated_at, ?) WHERE user_id = ? AND id = ?')
+      .bind(last.createdAt, last.userId, last.sessionId),
+    db.prepare(`UPDATE episode_summaries SET stale=1, updated_at=max(updated_at,?)
+      WHERE user_id=? AND session_id=? AND stale=0`)
+      .bind(last.createdAt, last.userId, last.sessionId),
+  ];
+}
+
+export async function appendEpisode(db: D1Database, input: AppendEpisodeInput): Promise<Episode> {
+  const episode = await prepareEpisode(input);
+  await db.batch(episodeAppendStatements(db, [episode]));
+  return episode;
 }
 
 export async function listEpisodes(
@@ -672,7 +654,7 @@ export async function getMemoryDetail(
       userId: v.user_id,
       memoryId: v.memory_id,
       version: v.version,
-      snapshot: isDeleted ? { ...snap, content: '' } : snap,
+      snapshot: isDeleted ? { ...snap, status: 'deleted' as const, content: '' } : snap,
       createdAt: v.created_at,
     };
   });
@@ -1048,6 +1030,11 @@ export async function deleteMemory(
          VALUES (?, ?, ?, ?, ?)`,
       )
       .bind(auth.userId, memoryId, nextVersion, JSON.stringify(deletedSnapshot), now),
+    // Keep the version keys needed for provenance, but erase every historical body.
+    db.prepare(`UPDATE memory_versions
+      SET snapshot_json = json_set(snapshot_json, '$.content', '', '$.status', 'deleted')
+      WHERE user_id = ? AND memory_id = ? AND version < ?`)
+      .bind(auth.userId, memoryId, nextVersion),
     db.prepare('DELETE FROM memories_fts WHERE rowid = ?').bind(existing.fts_rowid),
     ...deleteMemoryVectorStatements(db, {
       userId: auth.userId,

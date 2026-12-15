@@ -10,7 +10,9 @@
  *   and executes clear + full replacement inside ONE atomic `db.batch()` transaction so any failure rolls back cleanly.
  */
 
+import { z } from 'zod';
 import {
+  providerSchema,
   backupArchiveSchema,
   backupArchiveV2Schema,
   normalizeForFtsDocument,
@@ -37,8 +39,8 @@ import { writeAuditLog } from '../auth/middleware.js';
 import { DEFAULT_MODEL_ROUTING } from '../gateway/providers.js';
 import {
   allocateFtsRowId,
-  appendEpisode,
-  createConversation,
+  episodeAppendStatements,
+  prepareEpisode,
   embedTextForUser,
   rowToMemoryRecord,
   type MemoryRow,
@@ -61,7 +63,12 @@ export async function exportBackupArchive(
     db.prepare('SELECT * FROM episode_summaries WHERE user_id = ?').bind(userId),
     db.prepare('SELECT user_id, summary_id, episode_id FROM summary_episodes WHERE user_id = ?').bind(userId),
     db.prepare('SELECT * FROM memories WHERE user_id = ?').bind(userId),
-    db.prepare('SELECT user_id, memory_id, version, snapshot_json, created_at FROM memory_versions WHERE user_id = ?').bind(userId),
+    // Also protect exports from deletions made before historical snapshots were scrubbed.
+    db.prepare(`SELECT v.user_id, v.memory_id, v.version, v.created_at,
+        CASE WHEN m.status = 'deleted' THEN json_set(v.snapshot_json, '$.content', '', '$.status', 'deleted')
+             ELSE v.snapshot_json END AS snapshot_json
+      FROM memory_versions v JOIN memories m ON m.user_id = v.user_id AND m.id = v.memory_id
+      WHERE v.user_id = ?`).bind(userId),
     db.prepare(`SELECT me.* FROM memory_evidence me JOIN memories m ON me.user_id=m.user_id AND me.memory_id=m.id WHERE me.user_id=? AND m.status<>'deleted' AND m.review_status<>'rejected' AND NOT EXISTS (SELECT 1 FROM deleted_tombstones t WHERE t.user_id=m.user_id AND t.memory_id=m.id AND t.suppress_reextraction=1)`).bind(userId),
     db.prepare('SELECT * FROM graph_entities WHERE user_id = ?').bind(userId),
     db.prepare('SELECT * FROM graph_edges WHERE user_id = ?').bind(userId),
@@ -821,76 +828,90 @@ const imports:GraphEdgeRecord[]=archive.format==='pme_backup_v2'?archive.edges:a
   };
 }
 
+const importText = z.string().trim().min(1).max(131072);
+export const importSchema = z.object({
+  title: z.string().trim().max(256).default('Authorized Historical Import'),
+  sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  source: z.enum(['web', 'mcp', 'api', 'import']).default('import'),
+  provider: providerSchema.nullish(),
+  modelId: z.string().trim().min(1).max(128).nullish(),
+  content: importText.optional(),
+  turns: z.array(z.object({
+    role: z.enum(['user', 'assistant', 'system_import']),
+    content: importText,
+  })).min(1).max(12).optional(),
+  extractMemories: z.boolean().default(true),
+}).refine(input => Boolean(input.content) !== Boolean(input.turns), 'Provide content or turns');
+
 export async function importAuthorizedHistoricalText(
   db: D1Database,
   env: WorkerEnv,
   auth: AuthContext,
-  input: {
-    title: string;
-    content?: string;
-    sessionId?: string;
-    source?: 'web' | 'mcp' | 'api' | 'import';
-    provider?: 'openai' | 'gemini' | 'anthropic' | 'deepseek' | 'ollama' | 'workers_ai' | 'mock' | null;
-    modelId?: string | null;
-    turns?: Array<{ role: 'user' | 'assistant' | 'system_import'; content: string }>;
-    extractMemories?: boolean;
-  },
+  input: z.infer<typeof importSchema>,
 ) {
-  let targetSessionId: string | null = null;
-  if (input.sessionId) {
-    const owned = await db
-      .prepare('SELECT id FROM conversation_sessions WHERE user_id = ? AND id = ?')
-      .bind(auth.userId, input.sessionId)
-      .first<{ id: string }>();
-    if (owned) targetSessionId = owned.id;
+  const { userId } = auth;
+  const { source, provider, modelId, extractMemories } = input;
+  const turns = input.turns ?? [{ role: 'system_import' as const, content: input.content! }];
+  const sessionId = input.sessionId ?? generateId('conv');
+  const session = input.sessionId && await db.prepare(
+    'SELECT updated_at FROM conversation_sessions WHERE user_id=? AND id=?',
+  ).bind(userId, sessionId).first<{updated_at: number}>();
+  if (input.sessionId && !session) return { error: 'session_not_found' } as const;
+
+  // Store the request identity on the immutable episodes so retries survive export/restore.
+  // Legacy multi-turn clients can replay a batch within the same conversation. An explicit
+  // key also works if the first response (including the assigned session ID) was lost.
+  const digest = await sha256Hex(JSON.stringify([source, provider, modelId, extractMemories, turns]));
+  const identity = input.idempotencyKey
+    ? ['request', userId, source, input.idempotencyKey]
+    : ['session', userId, sessionId, turns.length > 1 ? digest : generateId('single')];
+  const batchId = await sha256Hex(JSON.stringify(identity));
+  const episodeIds = turns.map((_, i) => `ep_${batchId}_${i}`);
+  const replay = async () => {
+    const { results } = await db.prepare(`SELECT id, session_id, json_extract(metadata_json,'$.importDigest') AS digest
+      FROM episodes WHERE user_id=? AND id IN (SELECT value FROM json_each(?))`)
+      .bind(userId, JSON.stringify(episodeIds)).all<{id: string; session_id: string; digest: string}>();
+    if (!results.length) return null;
+    const existing = results[0]!.session_id;
+    if (results.length !== turns.length || (input.sessionId && existing !== input.sessionId) ||
+        results.some(row => row.session_id !== existing || row.digest !== digest)) {
+      return { error: 'idempotency_conflict' } as const;
+    }
+    return { sessionId: existing, episodeId: episodeIds[0]!, episodeIds, replayed: true,
+      extractedCount: 0, blockedPoisoningCount: 0 };
+  };
+  const previous = await replay();
+  if (previous) return previous;
+
+  const now = Math.max(Date.now(), session ? session.updated_at + 1 : 0);
+  const episodes = await Promise.all(turns.map((turn, i) => prepareEpisode({
+    userId, sessionId, role: turn.role, content: turn.content, source, provider, modelId,
+    eventType: source === 'import' ? 'import' : 'message',
+    importanceHint: turn.role === 'assistant' ? 0.45 : 0.75,
+    metadata: { importDigest: digest },
+  }, episodeIds[i], now + i)));
+  const writes = episodeAppendStatements(db, episodes);
+  if (!input.sessionId) {
+    writes.unshift(db.prepare(`INSERT INTO conversation_sessions (id,user_id,title,created_at,updated_at)
+      VALUES (?,?,?,?,?)`).bind(sessionId, userId, input.title || 'Authorized Import', now, now));
   }
-  if (!targetSessionId) {
-    const conv = await createConversation(db, auth.userId, input.title.trim() || 'Authorized Import');
-    targetSessionId = conv.id;
+  try {
+    await db.batch(writes);
+  } catch (error) {
+    // A concurrent duplicate loses the episode PK race and rolls back its entire batch.
+    const winner = await replay();
+    if (winner) return winner;
+    throw error;
   }
 
-  const normalizedTurns =
-    input.turns && input.turns.length > 0
-      ? input.turns
-          .filter((t) => typeof t.content === 'string' && t.content.trim().length > 0)
-          .slice(0, 12)
-      : input.content?.trim()
-        ? [{ role: 'system_import' as const, content: input.content.trim() }]
-        : [];
-
-  const source = input.source ?? 'import';
-  const eventType = source === 'import' ? 'import' : 'message';
-  const episodeIds: string[] = [];
   let extractedCount = 0;
   let blockedPoisoningCount = 0;
-
-  for (const turn of normalizedTurns) {
-    const episode = await appendEpisode(db, {
-      userId: auth.userId,
-      sessionId: targetSessionId,
-      role: turn.role,
-      content: turn.content.trim(),
-      source,
-      provider: input.provider ?? null,
-      modelId: input.modelId ?? null,
-      eventType,
-      importanceHint: turn.role === 'assistant' ? 0.45 : 0.75,
-    });
-    episodeIds.push(episode.id);
-
-    // Epistemic rule: extract semantic memories only from user-authored or explicitly imported text, never assistant replies
-    if (input.extractMemories !== false && turn.role !== 'assistant') {
-      const ext = await extractAndStoreFromEpisode(db, env, auth, episode);
-      extractedCount += ext.created.length + ext.updated.length;
-      blockedPoisoningCount += ext.blockedPoisoning.length;
-    }
+  for (const episode of episodes) {
+    if (!extractMemories || episode.role === 'assistant') continue;
+    const ext = await extractAndStoreFromEpisode(db, env, auth, episode);
+    extractedCount += ext.created.length + ext.updated.length;
+    blockedPoisoningCount += ext.blockedPoisoning.length;
   }
-
-  return {
-    sessionId: targetSessionId,
-    episodeId: episodeIds[0] ?? null,
-    episodeIds,
-    extractedCount,
-    blockedPoisoningCount,
-  };
+  return { sessionId, episodeId: episodeIds[0]!, episodeIds, replayed: false, extractedCount, blockedPoisoningCount };
 }

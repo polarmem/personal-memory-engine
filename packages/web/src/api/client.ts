@@ -82,7 +82,9 @@ export interface UserProfileResponse {
   user: Pick<User, 'id' | 'email' | 'dailyUsdLimit'>;
   totalActive: number;
   pendingConfirmationCount: number;
-  sections: ProfileSection[];
+  totalVisible: number;
+  nextOffset: number | null;
+  sections: (ProfileSection & { total: number })[];
 }
 
 export interface UsageSummaryResponse {
@@ -315,9 +317,9 @@ class PmeApiClient {
   }
 
   // Profile & Graph
-  getProfile(includeInferred = false) {
+  getProfile(includeInferred = false, offset = 0) {
     return this.request<UserProfileResponse>(
-      `/api/v1/profile?includeInferred=${includeInferred ? 'true' : 'false'}`,
+      `/api/v1/profile?includeInferred=${includeInferred ? 'true' : 'false'}&offset=${offset}`,
     );
   }
 
@@ -474,10 +476,11 @@ class PmeApiClient {
     );
   }
 
-  importHistoricalText(payload: { title: string; content: string; extractMemories?: boolean }) {
+  importHistoricalText(payload: { title: string; content: string; extractMemories?: boolean; idempotencyKey?: string }) {
     return this.request<{
       sessionId: string;
       episodeId: string;
+      replayed: boolean;
       extractedCount: number;
       blockedPoisoningCount: number;
     }>('/api/v1/data/import-episodes', {

@@ -70,7 +70,7 @@ flowchart TB
 
 ### 1. Four-Layer Memory Model
 - **Episodic Memory (`episodes`, `conversation_sessions`)**: Preserves raw conversations, timestamps, source client (`web` / `mcp` / `api` / `import`), provider/model provenance, and immutable SHA-256 content digests. Consolidation never mutates raw episodes.
-- **Semantic Memory (`memories`, `memory_versions`, `memory_evidence`)**: Extracts structured knowledge across 8 categories (`preference`, `personality_pattern`, `skill_knowledge`, `long_term_goal`, `relationship`, `life_experience`, `project`, `explicit_fact`). Enforces orthogonal `epistemic_type` (`objective_fact` | `user_statement` | `model_inference`) vs `review_status` (`unreviewed` | `pending_confirmation` | `confirmed` | `rejected`) per `ADR-003`. Every update creates an immutable version snapshot and links exact episode quote spans.
+- **Semantic Memory (`memories`, `memory_versions`, `memory_evidence`)**: Extracts structured knowledge across 8 categories (`preference`, `personality_pattern`, `skill_knowledge`, `long_term_goal`, `relationship`, `life_experience`, `project`, `explicit_fact`). Enforces orthogonal `epistemic_type` (`objective_fact` | `user_statement` | `model_inference`) vs `review_status` (`unreviewed` | `pending_confirmation` | `confirmed` | `rejected`) per `ADR-003`. Updates keep version snapshots and link exact evidence spans. Deletion redacts historical snapshot text.
 - **Relational Memory Graph (`graph_entities`, `graph_edges`, `memory_entity_links`)**: Implemented natively in D1 (`ADR-002`) with strict tenant scoping and bounded 1–2 hop traversal caps.
 - **Sleep-Like Consolidation (`consolidation_runs`, `episode_summaries`)**: Periodic Cron (`0 19 * * *` UTC) and manual runs perform session summarization, strict equivalence deduplication (preserving numeric punctuation & negations), conflict detection, staleness flagging, and pattern abstraction without altering raw evidence.
 
@@ -94,7 +94,8 @@ flowchart TB
   - `get_recent_context` (`context:read`)
   - `get_memory_sources` (`memory:read`)
   - `consolidate_memory` (`memory:consolidate`)
-- **Multi-Turn Sync API**: `POST /api/v1/data/import-episodes` accepts incremental `turns` appended to an existing `sessionId`, running semantic extraction strictly on user turns.
+- **Multi-Turn Sync API** accepts 1–12 turns or one historical text per request at `POST /api/v1/data/import-episodes`. Supply a stable `idempotencyKey` per batch for [safe retries](./CODEX_PME_INTEGRATION.md#32-hook-2--incremental-asynchronous-chat-sync-stop). Assistant replies never drive semantic extraction.
+- **Profile pagination** applies the same filters to the REST and MCP views. Both report account-wide active and pending totals and up to 200 visible records per page. Pass `nextOffset` as `offset` until it is null. Keep `includeInferred` unchanged while paging.
 - **Ready-Made Integrations**:
   - Antigravity global plugin template (`PreInvocation` recall + `Stop` async redacted sync + Stdio MCP bridge): [`packages/integrations/antigravity-pme-plugin/`](./packages/integrations/antigravity-pme-plugin/README.md)
   - GPT Codex CLI integration guide: [`CODEX_PME_INTEGRATION.md`](./CODEX_PME_INTEGRATION.md)
@@ -103,7 +104,7 @@ flowchart TB
 - **Default-Deny Auth & Multi-Tenant Isolation**: All `/api/v1/*` and `/mcp` routes require authenticated owner sessions (`__Host-pme_session` HTTPS cookie + CSRF + `Origin` check) or scoped Bearer PATs (`pme_...`). All 25 D1 tables enforce `(user_id, ...)` composite foreign keys.
 - **Credential Protection**: Passwords hashed with PBKDF2-SHA256; commercial API keys encrypted at rest with AES-256-GCM + per-record AAD (`provider_credentials`) and never returned in plaintext or backup exports.
 - **Prompt Injection & Memory Poisoning Defense**: Retrieved memories are isolated inside `<pme_memory_context>` untrusted-data fences; extraction and CRUD paths block instruction-override payloads and log security events to `audit_logs`.
-- **Cascading Deletion & Anti-Resurrection**: Deleting a memory atomically purges D1 rows, FTS5 entries, vectors, graph links, and outbox items while writing `deleted_tombstones` that prevent re-extraction or resurrection across older backup restores.
+- **Deletion** clears the current memory and its version text, removes search entries and links, and records a tombstone. New exports redact old deleted snapshots too. Raw conversations, their summaries and previously downloaded backups may still contain the same words.
 
 ---
 
@@ -132,10 +133,10 @@ personal-memory-engine/
 | Verification Suite | Verified Result |
 | :--- | :--- |
 | TypeScript (`npm run typecheck`) | **0 errors** across `@pme/shared`, `@pme/worker`, `@pme/web` |
-| Unit + Real Miniflare D1/FTS5 Integration (`npm test`) | **27 / 27 passed** (auth, multi-model, temporal graph intervals & evidence, alias lookup, zero-injection, conflict, cascade delete, MCP `403`, atomic V1/V2 restore, tombstones) |
-| Multilingual Synthetic Eval (`npm run eval` -> [`eval/reports/latest.md`](./eval/reports/latest.md)) | **Recall@5: 100.0%** · **Precision@5: 93.3%** · **Extraction: 100% (8/8)** · **Conflict: 100% (3/3)** · **Adversarial: 100% (3/3)** · **Leaks: 0** · **Avg Injected: 69.8 tokens** |
-| Live Cloudflare Production E2E (`12/12`) | **DeepSeek `deepseek-flash` ↔ Workers AI Llama 3.1 8B + `@cf/baai/bge-m3` (1024d)** cross-session recall, versioned correction, injection block, secret-free export, cascade delete, live HTTPS `/mcp` (`8` tools, `403` scope isolation) |
-| Production Bundle & Startup | Worker `80.06 KiB` gzip (`5 ms` cold start) · Vue 3 SPA `52.00 kB` JS / `3.89 kB` CSS gzip |
+| Unit + Real Miniflare D1/FTS5 Integration (`npm test`) | **42 / 42 passed** (auth, multi-model, temporal graph intervals & evidence, alias lookup, zero-injection, conflict, cascade delete, MCP `403`, atomic V1/V2 restore, tombstones) |
+| Multilingual Synthetic Eval (`npm run eval` -> [`eval/reports/latest.md`](./eval/reports/latest.md)) | **Recall@5: 87.5%** · **Precision@5: 93.3%** · **Extraction: 100% (8/8)** · **Conflict: 100% (3/3)** · **Adversarial: 100% (3/3)** · **Leaks: 0** · **Avg Injected: 62 tokens** |
+| Prior Cloudflare release E2E (`12/12`, not rerun for this revision) | **DeepSeek `deepseek-flash` ↔ Workers AI Llama 3.1 8B + `@cf/baai/bge-m3` (1024d)** cross-session recall, versioned correction, injection block, secret-free export, cascade delete, live HTTPS `/mcp` (`8` tools, `403` scope isolation) |
+| Local production build | Worker dry run `97.26 KiB` gzip · Vue 3 SPA `77.31 kB` JS / `9.50 kB` CSS gzip |
 
 ---
 

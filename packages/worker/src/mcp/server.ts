@@ -145,10 +145,13 @@ const tools = {
     'Read the structured personal profile grouped across all 8 semantic categories.',
     {
       type: 'object',
-      properties: { includeInferred: { type: 'boolean', default: false } },
+      properties: {
+        includeInferred: { type: 'boolean', default: false },
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Use nextOffset to read the next 200 visible items.' },
+      },
       additionalProperties: false,
     },
-    (env, auth, args) => getUserProfile(env.DB, auth.userId, args.includeInferred),
+    (env, auth, args) => getUserProfile(env.DB, auth.userId, args.includeInferred, args.offset),
   ),
   get_recent_context: tool(
     schemas.get_recent_context,

@@ -19,6 +19,7 @@ const importTitle = ref(tx('历史授权笔记导入','Imported notes'));
 const importContent = ref('');
 const importNotice = ref('');
 const importError = ref('');
+let pendingImport: { title: string; content: string; idempotencyKey: string } | null = null;
 
 async function loadTimeline() {
   loading.value = true;
@@ -41,14 +42,18 @@ async function handleImport() {
   importError.value = '';
   importNotice.value = '';
   try {
-    const res = await api.importHistoricalText({
-      title: importTitle.value.trim() || 'Imported Archive',
-      content: importContent.value.trim(),
-      extractMemories: true,
-    });
+    const title = importTitle.value.trim() || 'Imported Archive';
+    const content = importContent.value.trim();
+    if (!pendingImport || pendingImport.content !== content || pendingImport.title !== title) {
+      pendingImport = {title, content, idempotencyKey: crypto.randomUUID()};
+    }
+    const res = await api.importHistoricalText({...pendingImport, extractMemories: true});
+    pendingImport = null;
     importContent.value = '';
     showImport.value = false;
-    importNotice.value = tx('已导入 ' + res.episodeId + '，提取 ' + res.extractedCount + ' 条，拦截 ' + res.blockedPoisoningCount + ' 条。', 'Imported ' + res.episodeId + '. Extracted: ' + res.extractedCount + ', blocked: ' + res.blockedPoisoningCount + '.');
+    importNotice.value = res.replayed
+      ? tx('该批次已导入，没有重复写入。', 'This batch was already imported.')
+      : tx('已导入 ' + res.episodeId + '，提取 ' + res.extractedCount + ' 条，拦截 ' + res.blockedPoisoningCount + ' 条。', 'Imported ' + res.episodeId + '. Extracted: ' + res.extractedCount + ', blocked: ' + res.blockedPoisoningCount + '.');
     await loadTimeline();
     emit('telemetry-changed');
   } catch (err) {
